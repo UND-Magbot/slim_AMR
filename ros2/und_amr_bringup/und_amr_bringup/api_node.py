@@ -8240,6 +8240,15 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
     #   TURN_W_OPEN_NORACK 로 돈다. 렉을 들었거나 상태를 모르면 예전 그대로.
     TURN_SETTLE_MIN_S = 0.3
     TURN_W_OPEN_NORACK = 0.70
+    # 2026-11-25 거의 반대(150도 넘게)로 도는 도착 회전의 첫 회차 방향을 고정한다.
+    #   0 = 예전(멈추기 직전 돌던 방향, 없으면 오차 쪽), +1 = 왼쪽(반시계), -1 = 오른쪽(시계).
+    #   ⚠ 0 이면 ±180 근처에서 방향이 섞이고, 방향마다 실제로 서는 자리가 3~4cm 다르다 — SLAM 은 못 본다.
+    #   같은 날 1↔2 10회씩, 실제(repeat_probe 스캔 ICP) POI 2 앞뒤: 시계 고정 ±7.1, 반시계 고정 ±7.6,
+    #   예전(0) ±17.3mm (odom 으로 잰 실제 방향: 반시계 7회 -0.4±8.3, 시계 2회 +46/+25mm).
+    #   POI 1 은 반시계 ±4.5 / 시계 ±6.1 / 예전 ±7.5. 차체가 구동축 중심 직사각형이라 180도는 어느 쪽으로
+    #   돌아도 쓸고 가는 영역이 같다. 막히면 _turn_pick_dir 가 반대로 돈다. 두 번째 회차부터는 고정하지 않는다.
+    #   POST /test/arrive_turn_dir {"dir": -1|0|1} 로 재기동 없이 바꿀 수 있다(재기동하면 이 값).
+    ARRIVE_TURN_FORCE = 1
 
     def _turn_wmax(self):
         """도착 회전 최대 속도 [rad/s]."""
@@ -8430,8 +8439,12 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
             # 직전까지 돌던 방향으로 이어서 돈다 — 반대로 돌면 '왔다갔다' 로
             # 보였다(2026-09-29).
             hint = getattr(self, "_turn_hint", 0.0)
-            if abs(err) > math.radians(150) and hint and self._turn_pass == 1:
-                self._turn_dir = hint
+            force = getattr(self, "ARRIVE_TURN_FORCE", 0)
+            if abs(err) > math.radians(150) and self._turn_pass == 1:
+                if force:
+                    self._turn_dir = 1.0 if force > 0 else -1.0     # ARRIVE_TURN_FORCE 주석
+                elif hint:
+                    self._turn_dir = hint
             d = self._turn_pick_dir(err, self._turn_dir)
             if d is None:
                 self._turn_blocked_end("회전할 공간이 없어 방향 보정을 멈췄습니다")
@@ -10242,6 +10255,16 @@ class Handler(BaseHTTPRequestHandler):
             ok, msg = n.route_start(b.get("a"), b.get("b"), b.get("repeat", 1),
                                     b.get("dwell", 0.0), lift=b.get("lift", True))
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
+        elif p == "/test/arrive_turn_dir":
+            # 시험용: 거의 반대로 도는 도착 회전 방향 고정 (ARRIVE_TURN_FORCE 주석)
+            d = b.get("dir", 0)
+            if d not in (-1, 0, 1):
+                self._json({"ok": False, "message": "dir 은 -1(시계) 0(평소) 1(반시계)"}, 400)
+            else:
+                n.ARRIVE_TURN_FORCE = int(d)
+                n.get_logger().info("시험: 도착 반대 회전 방향 %s"
+                                    % {-1: "시계 고정", 0: "평소", 1: "반시계 고정"}[int(d)])
+                self._json({"ok": True, "dir": int(d)})
         elif p == "/poi/scan_reset":
             ok, msg = n.poi_scan_reset(b.get("name"))
             self._json({"ok": ok, "message": msg})

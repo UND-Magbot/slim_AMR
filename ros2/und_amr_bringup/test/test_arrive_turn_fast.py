@@ -74,3 +74,69 @@ def test_cancel_clears_np_turning(ApiNode):
     n._turn_timer = None
     n._turn_reset()
     assert n._np_turning is False
+
+
+# ---- 2026-11-25 시험용 도착 반대 회전 방향 고정 (ARRIVE_TURN_FORCE) ----
+
+def _spin_dirs(n, ticks=6):
+    """settle 에서 spin 으로 넘어간 뒤 몇 번 더 불러 매번 나간 회전 부호를 모은다."""
+    _ticks_until_spin(n, lambda t: False)
+    out = []
+    for _ in range(ticks):
+        n._turn_tick()
+        out.append(math.copysign(1.0, n._sim["w"]) if n._sim["w"] else 0.0)
+    return n._turn_dir, out
+
+
+def _near_reverse(ApiNode, err_deg, force=0, hint=0.0):
+    n = _turn_node(ApiNode)
+    # 목표 yaw 는 pi. 오차 err_deg 가 되게 로봇 방향을 둔다.
+    n._sim["yaw"] = math.pi - math.radians(err_deg)
+    n._turn_hint = hint
+    n.ARRIVE_TURN_FORCE = force
+    return n
+
+
+def test_default_is_counterclockwise(ApiNode):
+    # 2026-11-25 1↔2 A/B: 방향이 섞이면 POI 2 앞뒤 ±17mm, 한쪽 고정이면 ±7mm (ARRIVE_TURN_FORCE 주석)
+    assert ApiNode.ARRIVE_TURN_FORCE == 1
+    n = _turn_node(ApiNode)
+    n._sim["yaw"] = math.pi + math.radians(178.0)               # 오차 -178도, 힌트도 시계
+    n._turn_hint = -1.0
+    d, ws = _spin_dirs(n)
+    assert d == 1.0 and set(ws) == {1.0}
+
+
+def test_force_zero_keeps_old_rule(ApiNode):
+    d, ws = _spin_dirs(_near_reverse(ApiNode, -178.0, force=0))
+    assert d == -1.0 and set(ws) == {-1.0}                     # 오차 쪽
+    d, _ = _spin_dirs(_near_reverse(ApiNode, -178.0, force=0, hint=1.0))
+    assert d == 1.0                                            # 힌트(돌던 방향)
+
+
+def test_force_overrides_short_side_and_hint(ApiNode):
+    d, ws = _spin_dirs(_near_reverse(ApiNode, -178.0, force=1, hint=-1.0))
+    assert d == 1.0 and set(ws) == {1.0}                       # 먼 쪽(182도)으로 반시계, 매 주기 같은 방향
+    d, ws = _spin_dirs(_near_reverse(ApiNode, 178.0, force=-1, hint=1.0))
+    assert d == -1.0 and set(ws) == {-1.0}
+
+
+def test_force_ignored_for_small_turns(ApiNode):
+    d, _ = _spin_dirs(_near_reverse(ApiNode, 30.0, force=-1))
+    assert d == 1.0                                            # 150도 아래는 평소처럼 가까운 쪽
+
+
+def test_forced_long_way_finishes_at_target(ApiNode):
+    n = _near_reverse(ApiNode, -178.0, force=1)
+    _ticks_until_spin(n, lambda t: False)
+    dt = 1.0 / n.TURN_HZ
+    turned = 0.0
+    for _ in range(int(20.0 / dt)):
+        n._turn_tick()
+        if n._turn_phase != "spin":
+            break
+        n._sim["yaw"] += n._sim["w"] * dt
+        turned += n._sim["w"] * dt
+    assert n._turn_phase == "settle"
+    assert 175.0 < math.degrees(turned) < 185.0                # 한 바퀴 더 돌지 않는다
+    assert abs(math.degrees(n._yaw_err())) < 3.0

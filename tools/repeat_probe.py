@@ -154,7 +154,7 @@ def record(sec, path):
     f = open(path, "w", newline="")
     w = csv.writer(f)
     w.writerow(["t", "target", "n", "real_fwd", "real_left", "real_yaw",
-                "slam_fwd", "slam_left", "slam_yaw", "fit_mm", "inlier"])
+                "slam_fwd", "slam_left", "slam_yaw", "fit_mm", "inlier", "poi"])
     print("기록: %s (%.0f초)" % (path, sec), flush=True)
     seen = None
     prev_state = "waiting"          # 켜자마자 이미 기다리는 중이면 건너뛴다 (끝물일 수 있다)
@@ -175,39 +175,56 @@ def record(sec, path):
             continue
         seen = key
         tgt = r.get("target")
+        # 지금 서 있는 POI 이름. 다음 목표가 B 면 A 지점에 서 있다.
+        poi = r.get("a") if tgt == "B" else r.get("b")
         time.sleep(0.3)                       # 멈춘 직후 떨림이 가라앉게
-        t_a = time.time()
-        while time.time() - t_a < 2.0:
-            with lock:
-                got = [m for (ts, m) in scans if ts > t_a]
+        # 2026-11-25 움직임 판정을 map 대신 odom 으로 하고, 대기 안에서 다시 찍는다.
+        #   map 기준으로 보면 180도 돈 직후 SLAM 이 보정을 내는 동안 '움직임' 으로 잡혀
+        #   POI 2 도착 10회 중 5회를 버렸다(로봇은 서 있었다). odom 은 바퀴·IMU 라
+        #   실제로 굴렀을 때만 바뀐다. 대기 4초 중 앞 3초 안에서 조용한 구간을 찾는다.
+        got, slam, why = [], None, "스캔 부족"
+        t_end = time.time() + 3.0
+        while time.time() < t_end:
+            try:
+                o0 = tf2d("odom", "base_footprint")
+            except Exception:                                # noqa: BLE001
+                why = "odom 없음"
+                time.sleep(0.1)
+                continue
+            t_a = time.time()
+            while time.time() - t_a < 1.5:
+                with lock:
+                    got = [m for (ts, m) in scans if ts > t_a]
+                if len(got) >= N_SCANS:
+                    break
+                time.sleep(0.05)
+            try:
+                o1 = tf2d("odom", "base_footprint")
+                slam = tf2d("map", "base_footprint")
+            except Exception:                                # noqa: BLE001
+                why, slam = "TF 못 읽음", None
+                continue
+            if (math.hypot(o1[0] - o0[0], o1[1] - o0[1]) > 0.001
+                    or abs(math.atan2(math.sin(o1[2] - o0[2]), math.cos(o1[2] - o0[2])))
+                    > math.radians(0.1)):
+                why, got = "찍는 동안 바퀴가 움직임", []
+                continue
             if len(got) >= N_SCANS:
                 break
-            time.sleep(0.05)
-        try:
-            slam = tf2d("map", "base_footprint")
-        except Exception:                                    # noqa: BLE001
-            slam = None
-        # 찍는 동안 움직였으면 버린다 (0.3초 사이 SLAM 자세 비교)
-        try:
-            time.sleep(0.3)
-            slam3 = tf2d("map", "base_footprint")
-            if slam is not None and (math.hypot(slam3[0] - slam[0], slam3[1] - slam[1]) > 0.002
-                                     or abs(slam3[2] - slam[2]) > math.radians(0.2)):
-                print("  %s: 찍는 동안 움직임 — 버림" % tgt, flush=True)
-                continue
-        except Exception:                                    # noqa: BLE001
-            pass
+        if len(got) < N_SCANS:
+            print("  %s(%s): %s — 버림" % (tgt, poi, why), flush=True)
+            continue
         pts = [scan_points(m) for m in got[:N_SCANS]]
         if len(pts) < 2 or slam is None:
             print("  %s: 스캔/위치 부족 — 건너뜀" % tgt, flush=True)
             continue
-        if tgt not in ref:
+        if poi not in ref:                     # 2026-11-25 POI 이름으로 (경로가 바뀌어도 A·B 가 섞이지 않게)
             # 기준은 점을 다 쓴다 (점-선 ICP 의 법선도 한 번만 구한다)
-            ref[tgt] = (pts, slam, scan_icp.normals(pts[0]))
-            print("  %s: 기준 스캔 저장 (SLAM %.3f, %.3f, %.1f도)"
-                  % (tgt, slam[0], slam[1], math.degrees(slam[2])), flush=True)
+            ref[poi] = (pts, slam, scan_icp.normals(pts[0]))
+            print("  %s(%s): 기준 스캔 저장 (SLAM %.3f, %.3f, %.1f도)"
+                  % (tgt, poi, slam[0], slam[1], math.degrees(slam[2])), flush=True)
             continue
-        rpts, rslam, rn = ref[tgt]
+        rpts, rslam, rn = ref[poi]
         dst = rpts[0]
         guess = rel(rslam, slam)
         res = [scan_icp.icp(p[::4], dst, guess, dst_n=rn) for p in pts]
@@ -219,10 +236,10 @@ def record(sec, path):
         sf, sl, sy = rel(rslam, slam)
         w.writerow(["%.2f" % time.time(), tgt, len(res), "%.1f" % (x * 1000), "%.1f" % (y * 1000),
                     "%.2f" % math.degrees(yaw), "%.1f" % (sf * 1000), "%.1f" % (sl * 1000),
-                    "%.2f" % math.degrees(sy), "%.1f" % (fit * 1000), "%.2f" % inl])
+                    "%.2f" % math.degrees(sy), "%.1f" % (fit * 1000), "%.2f" % inl, poi])
         f.flush()
-        print("  %s: 실제 앞 %+6.1f 좌 %+6.1f mm %+5.2f도 | SLAM 앞 %+6.1f 좌 %+6.1f mm | 맞음 %.0f%% 잔차 %.0fmm"
-              % (tgt, x * 1000, y * 1000, math.degrees(yaw), sf * 1000, sl * 1000,
+        print("  %s(%s): 실제 앞 %+6.1f 좌 %+6.1f mm %+5.2f도 | SLAM 앞 %+6.1f 좌 %+6.1f mm | 맞음 %.0f%% 잔차 %.0fmm"
+              % (tgt, poi, x * 1000, y * 1000, math.degrees(yaw), sf * 1000, sl * 1000,
                  inl * 100, fit * 1000), flush=True)
     f.close()
     ex.shutdown()
@@ -234,8 +251,10 @@ def report(path):
     if not R:
         print("기록 없음")
         return
-    for tgt in sorted(set(r["target"] for r in R)):
-        xs = [r for r in R if r["target"] == tgt and float(r["inlier"]) >= 0.5]
+    # 2026-11-25 POI 이름이 있으면 그것으로 묶는다 (A·B 는 경로마다 다른 POI 다)
+    key = lambda r: r.get("poi") or r["target"]       # noqa: E731
+    for tgt in sorted(set(key(r) for r in R)):
+        xs = [r for r in R if key(r) == tgt and float(r["inlier"]) >= 0.5]
         if not xs:
             continue
         def col(k):
@@ -244,7 +263,7 @@ def report(path):
         sf, sl = col("slam_fwd"), col("slam_left")
         dist = [math.hypot(a, b) for a, b in zip(rf, rl)]
         print("== 지점 %s  %d회 (맞음 50%% 미만 %d회 뺌)"
-              % (tgt, len(xs), sum(1 for r in R if r["target"] == tgt) - len(xs)))
+              % (tgt, len(xs), sum(1 for r in R if key(r) == tgt) - len(xs)))
         print("  실제(라이다)  앞 %+5.1f ±%4.1f mm | 좌 %+5.1f ±%4.1f mm | 방향 %+.2f ±%.2f도 | 기준에서 거리 평균 %.1f 최대 %.1f mm"
               % (st.mean(rf), st.pstdev(rf), st.mean(rl), st.pstdev(rl), st.mean(ry), st.pstdev(ry),
                  st.mean(dist), max(dist)))
