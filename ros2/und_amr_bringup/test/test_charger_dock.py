@@ -42,7 +42,8 @@ class Sim:
         c, s = math.cos(-self.r[2]), math.sin(-self.r[2])
         dx, dy = P[:, 0] - self.r[0], P[:, 1] - self.r[1]
         x, y = c * dx - s * dy, s * dx + c * dy
-        keep = ~((np.abs(x) < 0.48175) & (np.abs(y) < 0.2094))
+        # scan_merger 차체 상자 + 여유 0.045 (2026-12-04 새 차체 0.420 / 0.153, 예전 0.43675 / 0.1644)
+        keep = ~((np.abs(x) < 0.420 + 0.045) & (np.abs(y) < 0.153 + 0.045))
         x, y = x[keep], y[keep]
         n_ = 2400
         inc = 2 * math.pi / n_

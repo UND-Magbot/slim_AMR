@@ -64,7 +64,8 @@ def _wrap(a):
 
 
 class ChargerDockMixin:
-    CHARGER_HALF_LEN = 0.43675  # 로봇 중심 -> 뒤끝 (URDF base_len/2)
+    # 로봇 중심 -> 뒤끝(충전 접점). 2026-12-04 새 차체 도면: 바퀴 중심 ~ 뒤끝 419mm (예전 0.43675)
+    CHARGER_HALF_LEN = 0.419
     CD_HZ = 20.0
     CD_BUSY = ("moving", "aligning", "maneuver", "backing")
     CD_ALIGN_N = 5            # 정렬 판단에 쓸 인식 수

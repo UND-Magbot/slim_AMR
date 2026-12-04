@@ -24,6 +24,9 @@ SLAM · nav2 · api_node · cart_detector 는 예전처럼 /scan 하나와 그 f
   body_margin 을 넓히자 점이 조금 바깥으로 옮겨 갔을 뿐이다. 이 방향 가까운 곳은 반대 모서리
   라이다가 바로 앞에서 본다. 먼 점(벽)은 그대로 둔다 — 차체 아래가 이 높이에서 뚫려 있어
   뒤 라이다가 차체 길이를 지나 4.5m 앞 벽까지 정상으로 본다(2026-10-30 확인).
+- 2026-12-04 렉을 들고 있으면 api_node 가 /carry_legs 로 알려 주는 렉 다리(로봇 기준) 둘레 r 안 점을
+  뺀다 — 함께 움직이는 다리가 장애물로 보여 '회전할 공간 없음'으로 멈췄다 (api_node rack_carry.py).
+  'laser' 는 base_footprint 와 같은 자리 · 방향이라(URDF, z 만 0.204) 그대로 쓴다.
 """
 import math
 
@@ -34,6 +37,9 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
+import json
 from sensor_msgs.msg import LaserScan
 
 
@@ -59,14 +65,20 @@ class ScanMerger(Node):
         g("range_min", 0.05)
         g("range_max", 40.0)
         # 차체 외곽 (base_footprint 기준) + 여유. URDF base_len/base_wid, 구동축 = 정중앙.
-        g("body_front", 0.43675)
-        g("body_rear", 0.43675)
-        g("body_half_width", 0.1644)
+        # 2026-12-04 새 차체 ±0.420 x ±0.153 (nav2 footprint 와 같게, 예전 0.43675 / 0.1644)
+        g("body_front", 0.420)
+        g("body_rear", 0.420)
+        g("body_half_width", 0.153)
         # ⚠ 2026-10-27 14:25: 8시간 왕복 중 앞 라이다에 차체 오른쪽 옆 3cm(축 앞 0.36m,
         #   y -0.19~-0.20)에 늘 붙어 다니는 점이 생겨 RPP '앞에 충돌'로 출발 못 함
         #   (사용자: "오른쪽 앞에 점때매 출발 못해"). 0.02 -> 0.045. 차체 4.5cm 안은
         #   nav2 외곽(0.165)으로도 어차피 지나갈 수 없는 거리다.
         g("body_margin", 0.045)
+        # ⚠ 2026-12-04: 뒤쪽은 따로 0.01. 0.045 로 자르면 충전소에 붙어 있을 때 V 홈(깊이 83mm)의
+        #   입구 45mm 가 잘려 나가 charger_detect 가 못 찾는다 → 기동 때 충전소 확인이 실패해
+        #   SLAM 이 옆으로 30cm 틀어진 채 남았다. 뒤 라이다 원본으로 시험: 자르는 선이 뒤끝 +0.02m
+        #   안쪽이면 인식, +0.03m 부터 못 찾음. 0.045 는 앞쪽 옆 유령 점(위) 때문이라 뒤에는 필요 없다.
+        g("body_margin_rear", 0.01)
         g("mount_radius", 0.08)        # 라이다 바로 옆 (거치대) 버림
         g("blind_half_deg", 15.0)       # 라이다 바로 뒤(센서 180도) ± 이만큼, blind_range 안 버림
         g("blind_range", 0.60)
@@ -80,7 +92,7 @@ class ScanMerger(Node):
         self.bins = int(p("bins"))
         self.rmin, self.rmax = float(p("range_min")), float(p("range_max"))
         m = float(p("body_margin"))
-        self.box = (-(float(p("body_rear")) + m), float(p("body_front")) + m,
+        self.box = (-(float(p("body_rear")) + float(p("body_margin_rear"))), float(p("body_front")) + m,
                     float(p("body_half_width")) + m)
         self.mount_r = float(p("mount_radius"))
         self.blind_half = math.radians(float(p("blind_half_deg")))
@@ -100,6 +112,19 @@ class ScanMerger(Node):
         self.create_subscription(LaserScan, self.rear_topic,
                                  lambda m: self.on_scan("rear", m), qos_profile_sensor_data)
         self._warned = set()
+        self.legs = np.zeros((0, 2))       # 들고 있는 렉 다리 (로봇 기준), 2026-12-04
+        self.leg_r = 0.10
+        self.carry_box = None              # 들고 있는 렉 바깥 상자 [x0, x1, y0, y1] (있으면 이것으로 뺀다)
+        # 2026-12-04 들고 있는 렉 다리 뒤 그림자: 라이다에서 다리를 스치거나 가린 빔의 점을 뺀다.
+        #   사용자: "렉을 들면 장애물이 생겨" (실제 물체 없음). 앞 라이다(0.354, +0.115) 빔이 앞 왼쪽 다리
+        #   (0.22, +0.21) 가장자리를 3.3cm 차이로 스쳐 센서 거리 0.38~0.48m 에 3초 1321점(크롬 다리 혼합 반사).
+        #   3차의 (-0.33,-0.44) (-0.13,+0.33) 도 같은 식(뒤 라이다 - 뒤 오른쪽 다리, 앞 라이다 - 앞 왼쪽 다리).
+        #   배경 거리에 따라 자리가 바뀌어 '함께 움직이는 점' 자동 측정에는 안 잡혔다.
+        self.leg_shadow_w = 0.06           # 다리 중심 ~ 빔 거리 이 안이면 [m]
+        self.leg_shadow_len = 0.8          # 다리 뒤 이 거리까지 [m]
+        self.create_subscription(String, "/carry_legs", self.on_legs,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                            durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.get_logger().info("%s + %s -> %s (%s)" % (self.front_topic, self.rear_topic,
                                                         p("out_topic"), self.out_frame))
 
@@ -107,6 +132,144 @@ class ScanMerger(Node):
         if key not in self._warned:
             self._warned.add(key)
             self.get_logger().warn(msg)
+
+    def on_legs(self, m):
+        try:
+            d = json.loads(m.data)
+            legs = np.asarray(d.get("legs") or [], dtype=float).reshape(-1, 2)
+            r = float(d.get("r", 0.10))
+            box = d.get("box")
+            box = [float(v) for v in box] if box and len(legs) else None
+            cart = d.get("cart")
+        except (ValueError, TypeError):
+            return
+        if not len(legs) or box is None:
+            self.ghost_reset(clear_mask=True)           # 렉을 내리면 배운 가짜 점도 지운다
+            self.g_cart = None
+        elif cart and cart != getattr(self, "g_cart", None):
+            self.ghost_reset(clear_mask=True)
+            self.g_cart = cart
+            self.g_mask = self.ghost_load(cart)         # 같은 렉에서 전에 배운 칸은 들자마자 뺀다
+            if self.g_mask:
+                self.get_logger().info("렉(%s) 가짜 점 칸 %d개 불러옴" % (cart, len(self.g_mask)))
+        self.legs, self.leg_r, self.carry_box = legs, r, box
+        if box:
+            self.get_logger().info("렉 빼기: 상자 x %+.3f~%+.3f y %+.3f~%+.3f" % tuple(box))
+        else:
+            self.get_logger().info("렉 다리 빼기: %s" % ("끔" if not len(legs) else
+                                   " ".join("(%+.2f,%+.2f)" % tuple(p) for p in legs) + " r %.2f" % r))
+
+    # ------------------------------------------------------------ 렉을 든 동안 생기는 가짜 점 (2026-12-04)
+    # 사용자: "렉을 들면 장애물이 생겨" (그 자리에 실제 물체 없음, 지도에도 없음). 앞 라이다가 로봇 왼쪽
+    # (+0.06~+0.10, +0.40~+0.46) 에 센서 거리 0.38~0.48m 로 3초 1321점 — 렉 다리 · 캐스터(크롬) 반사로 보인다.
+    # 다리 중심에서 빔까지 8.7~10.5cm 라 다리 그림자(leg_shadow, 6cm)로는 안 잡히고, 그림자를 그만큼 넓히면
+    # 앞 라이다 바로 옆이라 84도를 지운다. 대신: 렉을 든 동안 로봇이 움직여도 로봇 기준 같은 칸에 늘 있는
+    # 점 = 렉이 만든 가짜 -> 그 칸을 뺀다. footprint 는 키우지 않는다(0.94m 폭이 되면 못 다닌다).
+    GHOST_CELL = 0.04
+    GHOST_MARGIN = 0.35        # 렉 상자 바깥 이 안만 본다
+    GHOST_MOVE = 0.5           # 이만큼 움직인(회전은 0.3m/rad 로 셈) 창마다 판단
+    GHOST_FRAC = 0.8           # 그 창의 장 중 이 비율 넘게 같은 칸에 보이면 가짜
+    GHOST_WALL = 0.5           # 한쪽 옆으로 이보다 길게 이어지면 나란한 벽 — 빼지 않는다
+    GHOST_LEG_R = 0.30         # 다리 중심에서 이 안 칸만 가짜로 배운다
+
+    GHOST_FILE = __import__("os").path.expanduser("~/.und_amr_ghost.json")
+    GHOST_MAX = 80             # 렉 하나에 이 칸 수까지만 남긴다
+
+    def ghost_load(self, cart):
+        try:
+            with open(self.GHOST_FILE, encoding="utf-8") as f:
+                return {tuple(c) for c in json.load(f).get(cart, [])}
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def ghost_save(self):
+        cart = getattr(self, "g_cart", None)
+        if not cart:
+            return
+        try:
+            with open(self.GHOST_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            d = {}
+        d[cart] = sorted(self.g_mask)[:self.GHOST_MAX]
+        try:
+            with open(self.GHOST_FILE, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        except OSError:
+            pass
+
+    def ghost_reset(self, clear_mask=False):
+        self.g_counts, self.g_frames, self.g_move, self.g_last = {}, 0, 0.0, None
+        if clear_mask:
+            if getattr(self, "g_mask", None):
+                self.get_logger().info("렉 가짜 점 칸 %d개 지움" % len(self.g_mask))
+            self.g_mask = set()
+
+    def ghost_learn(self, P, stamp, pose=None):
+        if not hasattr(self, "g_counts"):
+            self.ghost_reset(clear_mask=True)
+        pose = pose if pose is not None else self.base_pose(stamp)
+        if pose is None:
+            return
+        if self.g_last is not None:
+            dyaw = math.atan2(math.sin(pose[2] - self.g_last[2]), math.cos(pose[2] - self.g_last[2]))
+            self.g_move += math.hypot(pose[0] - self.g_last[0], pose[1] - self.g_last[1]) + 0.3 * abs(dyaw)
+        self.g_last = pose
+        b, g, c = self.carry_box, self.GHOST_MARGIN, self.GHOST_CELL
+        if len(P):
+            k = (P[:, 0] > b[0] - g) & (P[:, 0] < b[1] + g) & (P[:, 1] > b[2] - g) & (P[:, 1] < b[3] + g)
+            # 점은 칸 경계를 오가며 흔들린다(실측: 4cm 칸 한 곳에 80% 넘게 머문 칸 0개) — 이웃 칸까지 센다
+            base = set(map(tuple, np.floor(P[k] / c).astype(int).tolist()))
+            for cell in {(x + dx, y + dy) for x, y in base for dx in (-1, 0, 1) for dy in (-1, 0, 1)}:
+                self.g_counts[cell] = self.g_counts.get(cell, 0) + 1
+        self.g_frames += 1
+        if self.g_move < self.GHOST_MOVE:
+            return
+        hot = [cell for cell, n in self.g_counts.items() if n >= self.GHOST_FRAC * self.g_frames]
+        # ⚠ 다리 둘레 GHOST_LEG_R 안 칸만. 8차(17:15) 에 다리에서 먼 (+0.62,+0.58) (+0.70,-0.50) 까지 배워
+        #   그 자리 진짜 장애물을 못 볼 뻔했다. 실측 가짜 점은 모두 다리에서 0.21~0.27m 였다.
+        legs = getattr(self, "legs", None)
+        if legs is not None and len(legs):
+            hot = [h for h in hot if np.min(np.hypot(legs[:, 0] - (h[0] + 0.5) * c,
+                                                     legs[:, 1] - (h[1] + 0.5) * c)) <= self.GHOST_LEG_R]
+        new = []
+        for side in (1, -1):                           # 왼쪽 / 오른쪽 옆 칸이 길게 이어지면 벽
+            q = [h for h in hot if side * (h[1] + 0.5) * c > (b[3] if side > 0 else -b[2])]
+            if q and (max(h[0] for h in q) - min(h[0] for h in q) + 1) * c > self.GHOST_WALL:
+                hot = [h for h in hot if h not in q]
+        for h in hot:
+            if h not in self.g_mask:
+                new.append(h)
+                self.g_mask.add(h)
+        if new and len(self.g_mask) <= self.GHOST_MAX:
+            self.ghost_save()
+        if new:
+            self.get_logger().info("렉 가짜 점 칸 %d개 더함 (%d장, %.2fm): %s" % (
+                len(new), self.g_frames, self.g_move,
+                " ".join("(%+.2f,%+.2f)" % ((x + 0.5) * c, (y + 0.5) * c) for x, y in new[:8])))
+        self.ghost_reset()
+
+    def ghost_drop(self, P):
+        m = getattr(self, "g_mask", None)
+        if not m or not len(P):
+            return P
+        c = self.GHOST_CELL
+        C = np.floor(P / c).astype(int)
+        bad = np.zeros(len(P), dtype=bool)
+        for dx in (-1, 0, 1):                          # 이웃 칸까지 (가짜 점이 칸 경계에서 흔들림)
+            for dy in (-1, 0, 1):
+                bad |= np.array([(int(x) + dx, int(y) + dy) in m for x, y in C])
+        return P[~bad]
+
+    def drop_legs(self, P):
+        """들고 있는 렉 다리 둘레 leg_r 안 점을 뺀다."""
+        if not len(self.legs) or not len(P):
+            return P
+        b = getattr(self, "carry_box", None)
+        if b:                              # 2026-12-04 렉 바깥 상자 안 점 = 렉 자신 (판 · 선반 · 캐스터)
+            return P[~((P[:, 0] > b[0]) & (P[:, 0] < b[1]) & (P[:, 1] > b[2]) & (P[:, 1] < b[3]))]
+        d2 = ((P[:, None, :] - self.legs[None, :, :]) ** 2).sum(-1)
+        return P[(d2 > self.leg_r ** 2).all(1)]
 
     # ------------------------------------------------------------ 좌표
     def extrinsic(self, frame):
@@ -148,7 +311,26 @@ class ScanMerger(Node):
         y = ly + r * np.sin(a + lyaw)
         x0, x1, hw = self.box
         body = (x > x0) & (x < x1) & (np.abs(y) < hw)
+        body |= self.leg_shadow(lx, ly, x, y, r)
         return np.stack([x[~body], y[~body]], 1)
+
+    def leg_shadow(self, lx, ly, x, y, r):
+        """들고 있는 렉 다리를 스치거나 다리 뒤로 지나간 빔의 점 (라이다 (lx, ly) 기준). 렉 없으면 모두 False."""
+        out = np.zeros(len(x), dtype=bool)
+        legs = getattr(self, "legs", None)
+        if legs is None or not len(legs) or not len(x):
+            return out
+        px, py = x - lx, y - ly
+        for gx, gy in legs:
+            dx, dy = gx - lx, gy - ly
+            d = math.hypot(dx, dy)
+            if d < 1e-3:
+                continue
+            t = (px * dx + py * dy) / d                  # 빔 방향으로 다리까지 투영
+            perp = np.abs(px * dy - py * dx) / d         # 다리 중심 ~ 빔
+            out |= (t > d - getattr(self, "leg_shadow_w", 0.06)) & (perp < getattr(self, "leg_shadow_w", 0.06)) \
+                & (r < d + getattr(self, "leg_shadow_len", 0.8))
+        return out
 
     def shadows(self, r, inc):
         """비스듬히 스친 점 (그림자 · 혼합 반사). 이웃(±window 칸) 점과 이은 선이 빔 방향과
@@ -192,7 +374,11 @@ class ScanMerger(Node):
         else:
             self.warn_once("none" + which, "%s 스캔이 아직 없다 — 한 대만으로 낸다" % (
                 "뒤" if which == "front" else "앞"))
-        self.publish(np.concatenate(parts, 0), m.header.stamp)
+        P = self.drop_legs(np.concatenate(parts, 0))
+        if getattr(self, "carry_box", None):
+            self.ghost_learn(P, m.header.stamp)
+            P = self.ghost_drop(P)
+        self.publish(P, m.header.stamp)
 
     def move(self, q, st_from, st_to):
         """st_from 에 찍은 점을 st_to 의 로봇 자리 기준으로 (그 사이 움직인 만큼)."""

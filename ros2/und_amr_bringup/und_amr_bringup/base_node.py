@@ -47,6 +47,12 @@ BAT_RE = re.compile(
     r"soc=(?P<soc>\d+) soh=(?P<soh>\d+) rc=(?P<rc>\d+) ae=(?P<ae>\d+) "
     r"t=(?P<t>-?\d+) ttf=(?P<ttf>\d+) tte=(?P<tte>\d+) cyc=(?P<cyc>\d+) "
     r"age=(?P<age>\d+)")
+# 외부 입력 (펌웨어 io_in.c, 2026-12-04). 바뀌면 바로, 그 밖에는 2초마다 한 줄:
+#   [IO] PC0=1 PE1=1 PB7=1 PB4=1 PB3=1 PD3=1 PA15=1 ch=PB3
+# 값은 핀 레벨 그대로다. 어느 쪽이 '눌림/감지' 인지는 아직 모른다(1단계: 읽어서 알리기만).
+IO_RE = re.compile(r"\[IO\]((?: [A-Z]+\d+=[01])+) ch=(?P<ch>\S+)")
+IO_NAMES = {"PC0": "근접1", "PE1": "근접2", "PB7": "근접3", "PB4": "근접4",
+            "PB3": "ESTOP", "PD3": "소리 버튼", "PA15": "전원 버튼"}   # 12/04 사용자 정정
 # 상태 비트 (타보스 통신규약 6.2)
 BAT_FLAGS = ["과전압", "저전압", "충전 시 과전류", "사용 시 과전류", "고온", "저온",
              "BMU 오류"]
@@ -296,6 +302,9 @@ class BaseNode(Node):
         self.pub_bat = self.create_publisher(BatteryState, "/battery_state", 10)
         # BatteryState 에 없는 값(SOH, 남은 시간, 상태 비트 등)까지 담은 JSON
         self.pub_bat_detail = self.create_publisher(String, "/battery_detail", 10)
+        # 외부 입력(근접센서 · ESTOP · 버튼) 핀 레벨 JSON (2026-12-04)
+        self.pub_io = self.create_publisher(String, "/io_state", 10)
+        self.io = {}
         self.tf = TransformBroadcaster(self)
         self.create_subscription(Twist, "cmd_vel", self.on_cmd_vel, 10)
         # 최소 회전 반경을 적용하지 않는 지령. 가감속 제한은 그대로다.
@@ -847,13 +856,18 @@ class BaseNode(Node):
                         or "rejected" in line or "not enabled" in line
                         or "[UART1]" in line or "[DRIVE]" in line
                         or "[CAN2]" in line or "WRITE-FAIL" in line
-                        or "[LIFT]" in line):
+                        or "[LIFT]" in line
+                        or "[ESTOP] on" in line or "[ESTOP] off" in line
+                        or "[ETH]" in line):
                     self.get_logger().warn("펌웨어: %s" % line.strip())
                 if "[LIFT]" in line:
                     self._on_lift_line(line)
                     continue
                 if "[BAT]" in line:
                     self._on_battery_line(line)
+                    continue
+                if "[IO]" in line:
+                    self._on_io_line(line)
                     continue
                 m = FEEDBACK_RE.search(line)
                 if m:
@@ -879,6 +893,24 @@ class BaseNode(Node):
                     self._check_fault(axis)
             if len(self._buf) > 512:
                 self._buf = ""
+
+    def _on_io_line(self, line):
+        """펌웨어 [IO] 줄 -> /io_state. 바뀐 핀은 로그에 남긴다 (2026-12-04)."""
+        m = IO_RE.search(line)
+        if not m:
+            self.get_logger().info("펌웨어: %s" % line.strip())   # 진단 줄 (e u|d|n 등)
+            return
+        lv = {k: int(v) for k, v in (kv.split("=") for kv in m.group(1).split())}
+        ch = m.group("ch")
+        if ch != "-" and ch in lv:
+            self.get_logger().info("입력 변화: %s(%s) %s -> %d"
+                                   % (IO_NAMES.get(ch, ch), ch,
+                                      self.io.get(ch, "?"), lv[ch]))
+        self.io = lv
+        self.pub_io.publish(String(data=json.dumps(
+            {"t": time.time(), "changed": None if ch == "-" else ch,
+             "pins": [{"pin": k, "name": IO_NAMES.get(k, k), "level": v}
+                      for k, v in lv.items()]}, ensure_ascii=False)))
 
     def _on_battery_line(self, line):
         m = BAT_RE.search(line)

@@ -41,8 +41,8 @@ def test_measure_gives_dock_pose_behind_robot(ApiNode):
     fy = ry + math.sin(ryaw) * -1.119 + math.cos(ryaw) * -0.005
     assert math.hypot(st["face"][0] - fx, st["face"][1] - fy) < 0.01
     dx, dy, dyaw = st["dock"]
-    # 도킹 자세: 앞면에서 바깥으로 0.437m, 방향 = 로봇과 같은 쪽
-    assert abs(math.hypot(dx - st["face"][0], dy - st["face"][1]) - 0.43675) < 1e-6
+    # 도킹 자세: 앞면에서 바깥으로 로봇 중심~뒤끝(CHARGER_HALF_LEN), 방향 = 로봇과 같은 쪽
+    assert abs(math.hypot(dx - st["face"][0], dy - st["face"][1]) - ApiNode.CHARGER_HALF_LEN) < 1e-6
     assert abs(math.degrees(math.atan2(math.sin(dyaw - ryaw), math.cos(dyaw - ryaw)))) < 2.0
 
 

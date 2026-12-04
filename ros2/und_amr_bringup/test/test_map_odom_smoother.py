@@ -81,3 +81,31 @@ def test_pose_before_enable_is_kept_and_used(monkeypatch):
     assert n.cur is None and n._pending is m
     n._param_result(0.0)
     assert n.enabled and n.cur is not None and abs(n.cur[0] - 0.8) < 1e-9
+
+
+def test_param_query_lost_reply_is_retried(monkeypatch):
+    """SLAM 이 내려가는 순간 보낸 질문의 답이 영영 안 와도, 3초 뒤 다시 묻는다 (2026-12-04)."""
+    import types
+    import und_amr_bringup.map_odom_smoother as mos
+    cls = [v for v in vars(mos).values() if isinstance(v, type) and hasattr(v, "_check_slam")][0]
+    n = cls.__new__(cls)
+    n.enabled, n._param_fail, n._param_busy, n._param_t0 = True, 0, False, 0.0
+    n._pending, n.cur, n.tgt = None, None, None
+    n.get_logger = lambda: types.SimpleNamespace(info=lambda *a: None)
+    calls = []
+
+    class Fut:
+        def add_done_callback(self, cb):
+            pass                                   # 답이 안 온다
+    n.pcli = types.SimpleNamespace(service_is_ready=lambda: True,
+                                   call_async=lambda req: calls.append(1) or Fut())
+    now = [100.0]
+    monkeypatch.setattr(mos.time, "monotonic", lambda: now[0])
+    n._check_slam()
+    assert len(calls) == 1 and n._param_busy
+    now[0] += 1.0
+    n._check_slam()
+    assert len(calls) == 1                          # 아직 기다리는 중
+    now[0] += 3.0
+    n._check_slam()
+    assert len(calls) == 2                          # 한도가 지나 다시 물음

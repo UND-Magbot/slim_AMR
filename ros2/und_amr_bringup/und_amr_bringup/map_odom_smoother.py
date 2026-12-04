@@ -37,6 +37,7 @@ FUTURE_S = 0.2          # slam_toolbox transform_timeout 과 같게 (미래 시�
 STILL_V = 0.01
 STILL_W = 0.02
 PARAM_PERIOD_S = 1.0
+PARAM_TIMEOUT_S = 3.0   # 질문에 답이 이만큼 없으면 실패로 보고 다시 묻는다 (2026-12-04)
 PARAM_FAIL_MAX = 5      # SLAM 이 바빠 몇 번 답을 못 해도 끄지 않는다
 
 MAP, ODOM, BASE = "map", "odom", "base_footprint"
@@ -99,6 +100,7 @@ class MapOdomSmoother(Node):
         self._pending = None    # 켜지기 전에 온 /pose (2026-11-17 재부팅: 첫 /pose 를 버려 지도 좌표가 안 생김)
         self._param_fail = 0
         self._param_busy = False
+        self._param_t0 = 0.0
         self._last = time.monotonic()
         self.create_subscription(PoseWithCovarianceStamped, "/pose", self._on_pose, 10)
         self.create_subscription(Odometry, "/odom", self._on_odom, 20)
@@ -108,14 +110,21 @@ class MapOdomSmoother(Node):
 
     # SLAM 이 TF 를 안 내도록 떠 있을 때만 켠다
     def _check_slam(self):
+        # ⚠ 2026-12-04: SLAM 이 내려가는 순간 보낸 질문은 답이 영영 안 와 _param_busy 가 True 로 굳었다.
+        #   그러면 새 SLAM 이 떠도 다시 묻지 않아 '끔' 으로 남았고, map->odom 을 아무도 안 내 지도에서
+        #   로봇이 사라졌다(15:04~15:09). 기다림에 한도를 둔다.
         if self._param_busy:
-            return
+            if time.monotonic() - self._param_t0 < PARAM_TIMEOUT_S:
+                return
+            self._param_busy = False
+            self._param_result(None)
         if not self.pcli.service_is_ready():
             self._param_result(None)
             return
         req = GetParameters.Request()
         req.names = ["transform_publish_period"]
         self._param_busy = True
+        self._param_t0 = time.monotonic()
         fut = self.pcli.call_async(req)
         fut.add_done_callback(self._param_done)
 

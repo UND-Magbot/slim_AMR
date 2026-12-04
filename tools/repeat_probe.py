@@ -101,6 +101,10 @@ def rel(p0, p1):
     return c * dx + s * dy, -s * dx + c * dy, math.atan2(math.sin(d), math.cos(d))
 
 
+def stamp(m):
+    return m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+
+
 def http_json(path):
     with urllib.request.urlopen(API + path, timeout=1.0) as f:
         return json.loads(f.read())
@@ -114,25 +118,36 @@ def record(sec, path):
     from rclpy.qos import qos_profile_sensor_data
     from rclpy.executors import SingleThreadedExecutor
     from sensor_msgs.msg import LaserScan
+    from nav_msgs.msg import Odometry
+    from rclpy.duration import Duration
 
     rclpy.init()
     node = Node("repeat_probe")
-    buf = tf2_ros.Buffer()
+    # 회전 전 자세를 10초쯤 지나 묻는다 — 기본 10초 캐시로는 모자란다
+    buf = tf2_ros.Buffer(cache_time=Duration(seconds=30.0))
     tf2_ros.TransformListener(buf, node)
     scans = []
+    odoms = []                        # (헤더 시각, v, w) — 회전 전 정지 구간 찾기용
     lock = threading.Lock()
 
     def on_scan(m):
         with lock:
             scans.append((time.time(), m))
-            del scans[:-40]
+            del scans[:-450]          # 15Hz 30초
     node.create_subscription(LaserScan, "/scan", on_scan, qos_profile_sensor_data)
+
+    def on_odom(m):
+        with lock:
+            odoms.append((stamp(m), m.twist.twist.linear.x, m.twist.twist.angular.z))
+            del odoms[:-1200]         # 20Hz 60초
+    node.create_subscription(Odometry, "/odom", on_odom, 50)
     ex = SingleThreadedExecutor()
     ex.add_node(node)
     threading.Thread(target=ex.spin, daemon=True).start()
 
-    def tf2d(a, b):
-        tr = buf.lookup_transform(a, b, rclpy.time.Time())
+    def tf2d(a, b, at=None):
+        t = rclpy.time.Time() if at is None else rclpy.time.Time(nanoseconds=int(at * 1e9))
+        tr = buf.lookup_transform(a, b, t)
         q = tr.transform.rotation
         return (tr.transform.translation.x, tr.transform.translation.y,
                 math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
@@ -151,10 +166,72 @@ def record(sec, path):
         sys.exit("라이다 TF(base_footprint <- laser)를 못 읽었다")
 
     ref = {}                                  # 지점 -> (점들 목록, slam 자세)
+    pre_ref = {}                              # 지점 -> 회전 전 (점들, slam, 법선)
+
+    def pre_turn():
+        """방금 끝난 큰 제자리 회전(150도 넘게) 바로 앞 정지 구간의 스캔과 그때 SLAM 자세.
+
+        2026-11-25 남은 흩어짐이 진입이 끝난 자리에서 오는지, 180도 도는 동안 밀려서
+        생기는지 가르려고 잰다. 시각은 모두 메시지 헤더 기준(받은 시각은 줄 서기로
+        밀린다 — 측정 도구 조심)."""
+        with lock:
+            od = list(odoms)
+            sc = list(scans)
+        # ⚠ /odom 은 계단 값이다(v 약 0.0013 m/s, w 약 0.0145 rad/s 단위). 180도 회전은 지령이
+        #   끊긴 뒤에도 7도쯤 더 돌고 출렁이며 그 사이 w 가 0 을 지난다 — 끝에서부터 각을
+        #   쌓아 150도를 넘는 곳을 찾고, 거기서 w 가 한 계단 아래로 떨어질 때까지 앞으로 간다.
+        i = len(od) - 1
+        while i >= 0 and abs(od[i][2]) < 0.05:
+            i -= 1
+        if i < 1:
+            return None, "회전 못 찾음"
+        acc, m_ = 0.0, i
+        while m_ > 0 and abs(acc) < math.radians(150):
+            if abs(od[m_][1]) > 0.03 or od[i][0] - od[m_][0] > 15.0:
+                return None, "큰 회전 아님 (%.0f도)" % math.degrees(acc)
+            acc += od[m_ - 1][2] * (od[m_][0] - od[m_ - 1][0])
+            m_ -= 1
+        if abs(acc) < math.radians(150):
+            return None, "큰 회전 아님 (%.0f도)" % math.degrees(acc)
+        j = m_
+        while j > 0 and abs(od[j - 1][2]) > 0.03:
+            j -= 1
+        ang = sum(od[k][2] * (od[k + 1][0] - od[k][0]) for k in range(j, i))
+        if od[-1][0] - od[i][0] > 15.0:
+            return None, "회전이 너무 예전"
+        t_rot0 = od[j][0]
+        # 정지 구간. POI 1 은 진입이 끝나자마자(아직 1cm/s 안팎) 돌기 시작해 완전 정지가 없다 —
+        #   그때는 '거의 정지'(1.5cm/s 미만)를 받는다. 스캔 한 장(66ms) 동안 1mm 안쪽이다.
+        for vmax, wmax in ((0.006, 0.016), (0.015, 0.03)):
+            k = j - 1
+            while k >= 0 and abs(od[k][1]) < vmax and abs(od[k][2]) < wmax:
+                k -= 1
+            if j - (k + 1) >= 2:
+                break
+        else:
+            return None, "회전 전 정지 구간 없음"
+        t_still0 = od[k + 1][0]
+        got = [m for (_, m) in sc if t_still0 + 0.03 < stamp(m) < t_rot0 - 0.03]
+        if len(got) < 2:
+            return None, "회전 전 정지 %.2f초 — 스캔 %d장" % (t_rot0 - t_still0, len(got))
+        got = got[-N_SCANS:]
+        try:
+            slam = tf2d("map", "base_footprint", stamp(got[len(got) // 2]))
+        except Exception as e:                               # noqa: BLE001
+            return None, "회전 전 TF 못 읽음 (%s)" % type(e).__name__
+        return ([scan_points(m) for m in got], slam, math.degrees(ang), t_rot0 - t_still0), None
+
+    def icp_med(pts, refp, guess):
+        res = [scan_icp.icp(p[::4], refp[0][0], guess, dst_n=refp[2]) for p in pts]
+        return (st.median(v[0][0] for v in res), st.median(v[0][1] for v in res),
+                st.median(v[0][2] for v in res), st.median(v[2] for v in res))
+
     f = open(path, "w", newline="")
     w = csv.writer(f)
     w.writerow(["t", "target", "n", "real_fwd", "real_left", "real_yaw",
-                "slam_fwd", "slam_left", "slam_yaw", "fit_mm", "inlier", "poi"])
+                "slam_fwd", "slam_left", "slam_yaw", "fit_mm", "inlier", "poi",
+                "pre_fwd", "pre_left", "pre_slam_fwd", "pre_slam_left", "pre_inl",
+                "rot_fwd", "rot_left", "rot_deg", "pre_still_s"])
     print("기록: %s (%.0f초)" % (path, sec), flush=True)
     seen = None
     prev_state = "waiting"          # 켜자마자 이미 기다리는 중이면 건너뛴다 (끝물일 수 있다)
@@ -218,6 +295,27 @@ def record(sec, path):
         if len(pts) < 2 or slam is None:
             print("  %s: 스캔/위치 부족 — 건너뜀" % tgt, flush=True)
             continue
+        # --- 회전 전 자리 (2026-11-25) ---
+        pre, pwhy = pre_turn()
+        pcols = [""] * 9
+        if pre is None:
+            print("  %s(%s): 회전 전 못 잼 — %s" % (tgt, poi, pwhy), flush=True)
+        else:
+            ppts, pslam, pdeg, pstill = pre
+            if poi not in pre_ref:
+                pre_ref[poi] = (ppts, pslam, scan_icp.normals(ppts[0]))
+            pr = pre_ref[poi]
+            a = icp_med(ppts, pr, rel(pr[1], pslam))        # 회전 전 자리 (회전 전 기준에서)
+            b = icp_med(pts, pr, rel(pr[1], slam))          # 회전 뒤 자리 (같은 기준에서)
+            psf, psl, _ = rel(pr[1], pslam)
+            rf, rl = b[0] - a[0], b[1] - a[1]
+            pcols = ["%.1f" % (a[0] * 1000), "%.1f" % (a[1] * 1000), "%.1f" % (psf * 1000),
+                     "%.1f" % (psl * 1000), "%.2f" % min(a[3], b[3]),
+                     "%.1f" % (rf * 1000), "%.1f" % (rl * 1000), "%.0f" % pdeg, "%.2f" % pstill]
+            print("  %s(%s): 회전 전 실제 앞 %+6.1f 좌 %+6.1f | 회전으로 밀림 앞 %+6.1f 좌 %+6.1f mm "
+                  "(odom %.0f도, 정지 %.2f초, 맞음 %.0f%%)"
+                  % (tgt, poi, a[0] * 1000, a[1] * 1000, rf * 1000, rl * 1000, pdeg, pstill,
+                     min(a[3], b[3]) * 100), flush=True)
         if poi not in ref:                     # 2026-11-25 POI 이름으로 (경로가 바뀌어도 A·B 가 섞이지 않게)
             # 기준은 점을 다 쓴다 (점-선 ICP 의 법선도 한 번만 구한다)
             ref[poi] = (pts, slam, scan_icp.normals(pts[0]))
@@ -236,7 +334,7 @@ def record(sec, path):
         sf, sl, sy = rel(rslam, slam)
         w.writerow(["%.2f" % time.time(), tgt, len(res), "%.1f" % (x * 1000), "%.1f" % (y * 1000),
                     "%.2f" % math.degrees(yaw), "%.1f" % (sf * 1000), "%.1f" % (sl * 1000),
-                    "%.2f" % math.degrees(sy), "%.1f" % (fit * 1000), "%.2f" % inl, poi])
+                    "%.2f" % math.degrees(sy), "%.1f" % (fit * 1000), "%.2f" % inl, poi] + pcols)
         f.flush()
         print("  %s(%s): 실제 앞 %+6.1f 좌 %+6.1f mm %+5.2f도 | SLAM 앞 %+6.1f 좌 %+6.1f mm | 맞음 %.0f%% 잔차 %.0fmm"
               % (tgt, poi, x * 1000, y * 1000, math.degrees(yaw), sf * 1000, sl * 1000,
@@ -271,6 +369,16 @@ def report(path):
               % (st.mean(sf), st.pstdev(sf), st.mean(sl), st.pstdev(sl)))
         e = [math.hypot(a - c, b - d) for a, b, c, d in zip(rf, rl, sf, sl)]
         print("  실제와 SLAM 차이(위치 추정 틀어짐) 평균 %.1f 최대 %.1f mm" % (st.mean(e), max(e)))
+        # 2026-11-25 회전 전 자리와 회전으로 밀린 양 (있을 때만)
+        ps = [r for r in xs if r.get("pre_fwd") and float(r.get("pre_inl") or 0) >= 0.5]
+        if len(ps) >= 2:
+            def pc(k):
+                return [float(r[k]) for r in ps]
+            pf, pl, rf2, rl2 = pc("pre_fwd"), pc("pre_left"), pc("rot_fwd"), pc("rot_left")
+            print("  회전 전 실제  앞 %+5.1f ±%4.1f mm | 좌 %+5.1f ±%4.1f mm  (%d회, 회전 전 기준)"
+                  % (st.mean(pf), st.pstdev(pf), st.mean(pl), st.pstdev(pl), len(ps)))
+            print("  회전으로 밀림 앞 %+5.1f ±%4.1f mm | 좌 %+5.1f ±%4.1f mm  (회전 뒤 - 회전 전, 진입 방향 기준)"
+                  % (st.mean(rf2), st.pstdev(rf2), st.mean(rl2), st.pstdev(rl2)))
 
 
 def main():

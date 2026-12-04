@@ -348,6 +348,8 @@ const SECTIONS = [
   {id:'device', grp:'시스템', name:'장비 정보', ok:true},
   {id:'cartcal',grp:'시스템', name:'대차 실측',  ok:true},
   {id:'network',grp:'시스템', name:'네트워크',   ok:true},
+  {id:'sound',  grp:'시스템', name:'소리 시험',  ok:true},
+  {id:'io',     grp:'시스템', name:'입력 확인',  ok:true},
 ];
 
 const PANE = {
@@ -575,6 +577,41 @@ maps:`<section>
       onclick="mapLoad()">이 지도 적용</button>
     <button class="act danger" style="margin:0;flex:1" onclick="mapDelete()">삭제</button>
   </div></section>`,
+
+io:`<section>
+  <h2>센서 · 버튼 입력</h2>
+  <p class="note">STM 보드 입력 핀의 <b>지금 레벨(0/1)</b>입니다. 센서를 가리거나 버튼을 누르면
+   바뀌는 값을 보고, 어느 쪽이 '감지/눌림'인지 확인하는 화면입니다. 아직 로봇 동작과는 연결되지 않았습니다.</p>
+  <table id="ioLift"></table>
+  <table id="ioPins"></table>
+  <div id="ioMsg" class="actmsg"></div>
+ </section>
+ <section>
+  <h2>최근 변화</h2>
+  <table id="ioLog"></table>
+ </section>`,
+
+sound:`<section>
+  <h2>AUX 출력</h2>
+  <p class="note">로봇 PC 의 <b>헤드폰 단자(AUX)</b>로 소리를 냅니다.
+   AUX 가 꽂혀 있으면 PC 본체 스피커는 자동으로 꺼집니다.</p>
+  <table id="sndInfo"></table>
+  <div class="slider" style="margin-top:10px"><label>볼륨</label>
+    <input type="range" id="sndVol" min="0" max="100" step="5" value="80"
+           oninput="$('sndVolV').textContent=this.value+' %'" onchange="sndVolume(+this.value)">
+    <span class="val" id="sndVolV">-</span></div>
+  <div id="sndVolMsg" class="actmsg"></div>
+ </section>
+ <section>
+  <h2>소리 내기</h2>
+  <div id="sndList" class="modeseg" style="flex-wrap:wrap;gap:6px"></div>
+  <label class="tg" style="margin:10px 0;display:inline-flex"><input type="checkbox" id="sndLoop"> 무한 반복</label>
+  <div class="actrow">
+    <button class="act" onclick="sndPlay()">재생</button>
+    <button class="act" onclick="sndStop()" style="background:#5a2a2a">정지</button>
+  </div>
+  <div id="sndMsg" class="actmsg"></div>
+ </section>`,
 
 network:`<section>
   <h2>연결 방식</h2>
@@ -1308,6 +1345,8 @@ function go(id, fromHash){
   if(id==='device') loadDev();
   if(id==='cartcal') ccLoad();
   if(id==='network'){ nwNow(); nwList(false); }
+  if(id==='sound') sndLoad(true);
+  if(id==='io') ioLoad();
   if(id==='services') loadSvc();
   draw();
 }
@@ -1868,11 +1907,11 @@ function drawMap(){
           if(pass){ g.fillStyle=col; g.fill(); } else g.stroke();
         }
       }else if(q.kind==='charger'){
-        // 충전소 POI = 도킹을 마친 로봇 자세. 로봇 크기(0.8735 x 0.3288m) 점선 박스와
+        // 충전소 POI = 도킹을 마친 로봇 자세. 로봇 크기(0.84 x 0.305m, 2026-12-04 새 차체) 점선 박스와
         // 로봇이 바라보는 쪽(스테이션 반대) 화살표 (2026-11-13, 사용자 제안).
         // 실제 스테이션은 라이다로 보이면 drawCharger 가 따로 그린다.
         const cs=Math.cos(q.yaw), sn=Math.sin(q.yaw), CC='#ffb547';
-        const hl=0.43675, hw=0.1644;
+        const hl=0.420, hw=0.153;
         const box=[[hl,hw],[hl,-hw],[-hl,-hw],[-hl,hw]].map(([a,b])=>
           w2s(cv, q.x + a*cs - b*sn, q.y + a*sn + b*cs));
         g.beginPath(); box.forEach(([sx,sy],i)=> i?g.lineTo(sx,sy):g.moveTo(sx,sy)); g.closePath();
@@ -2305,6 +2344,70 @@ async function nwApSave(){
     $('nwApPw').value=''; nwNow();
   }catch(e){ msg.textContent='요청 실패'; msg.style.color='var(--bad)'; }
 }
+
+// ---------------------------------------------------------------- 입력 확인 (2026-12-04)
+async function ioLoad(){
+  let d; try{ d=await api('/io'); }catch(e){ $('ioMsg').textContent='상태를 못 읽었습니다'; return; }
+  $('ioMsg').textContent = d.ok ? '' : '입력 값이 들어오지 않습니다 (펌웨어/base_node 확인)';
+  const ls=d.lift_sensor||{};
+  $('ioLift').innerHTML = row('리프트 (근접센서)', ls.state==='down' ? '<span class="ok-txt">내려감 · 4개 모두 링 가까움</span>'
+      : ls.state==='up' ? '<span class="ok-txt">올라감 · 4개 모두 링 없음</span>'
+      : ls.state==='mixed' ? '<span class="bad-txt">4개가 다름 — '+(ls.odd||[]).join(', ')+' 확인 (센서 이상 또는 기울어짐)</span>' : '-');
+  $('ioPins').innerHTML = '<tr><th>이름</th><th>핀</th><th>레벨</th></tr>' + (d.pins||[]).map(q=>
+    `<tr><td>${q.name}</td><td>${q.pin}</td><td style="font-weight:700;color:${q.level?'var(--ok)':'var(--bad)'}">${q.level}</td></tr>`).join('');
+  $('ioLog').innerHTML = (d.log||[]).length
+    ? '<tr><th>시각</th><th>이름</th><th>변화</th></tr>' + d.log.map(e=>
+        `<tr><td>${new Date(e.t*1000).toLocaleTimeString()}</td><td>${e.name} (${e.pin})</td><td>${e.from} → ${e.to}</td></tr>`).join('')
+    : '<tr><td>아직 변화가 없습니다</td></tr>';
+}
+setInterval(()=>{ if(cur==='io') ioLoad(); },500);
+
+// ---------------------------------------------------------------- 소리 시험
+let sndSel='all', sndVolBusy=false;
+async function sndLoad(first){
+  let d; try{ d=await api('/sound'); }catch(e){ $('sndMsg').textContent='상태를 못 읽었습니다'; return; }
+  const nm=id=> id==='all' ? '전체 차례로' : ((d.sounds||[]).find(x=>x.id===id)||{}).name||id;
+  $('sndInfo').innerHTML=
+    row('AUX 단자', d.jack===true ? '<span class="ok-txt">꽂힘</span>'
+                  : d.jack===false ? '<span class="bad-txt">안 꽂힘 (본체 스피커로 나감)</span>' : '-')+
+    row('볼륨', d.volume==null ? '<span class="bad-txt">읽기 실패</span>'
+                  : d.volume+' %'+(d.unmuted===false?' (음소거)':''))+
+    row('재생', d.playing ? '<span class="ok-txt">'+nm(d.id)+(d.loop?' · 무한 반복':'')+
+                  ' · '+d.count+'번째</span>' : '멈춤')+
+    (d.error ? row('오류','<span class="bad-txt">'+d.error+'</span>') : '');
+  if(d.volume!=null && !sndVolBusy && (first || document.activeElement!==$('sndVol'))){
+    $('sndVol').value=d.volume; $('sndVolV').textContent=d.volume+' %';
+  }
+  if(first || !$('sndList').children.length){
+    const items=[{id:'all',name:'전체 차례로'}].concat(d.sounds||[]);
+    $('sndList').innerHTML=items.map(x=>'<button id="snd-'+x.id+'" onclick="sndPick(\''+x.id+'\')">'+
+      x.name+'</button>').join('');
+    sndPick(sndSel);
+  }
+}
+function sndPick(id){
+  sndSel=id;
+  document.querySelectorAll('#sndList button').forEach(b=>b.className=(b.id==='snd-'+id?'sel':''));
+}
+async function sndVolume(v){
+  sndVolBusy=true; $('sndVolMsg').textContent='바꾸는 중...';
+  try{
+    const d=await api('/sound/volume',{method:'POST',headers:{'Content-Type':'application/json'},
+                                        body:JSON.stringify({volume:v})});
+    $('sndVolMsg').textContent=d.message||'';
+  }catch(e){ $('sndVolMsg').textContent='실패'; }
+  sndVolBusy=false; sndLoad(false);
+}
+async function sndPlay(){
+  const d=await api('/sound/play',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:sndSel, loop:$('sndLoop').checked})});
+  $('sndMsg').textContent=d.message||''; setTimeout(()=>sndLoad(false),300);
+}
+async function sndStop(){
+  const d=await api('/sound/stop',{method:'POST'});
+  $('sndMsg').textContent=d.message||''; setTimeout(()=>sndLoad(false),300);
+}
+setInterval(()=>{ if(cur==='sound') sndLoad(false); },2000);
 
 async function nwNow(){
   try{
@@ -3055,12 +3158,39 @@ function mapDelete(){
   const n=selMap; selMap=null; mapsAct('/maps/'+n+'/delete');
 }
 
+// ---------------------------------------------------------------- 리프트 오류 팝업 (2026-12-04)
+// 올림/내림이 끝났는데 근접센서 4개 중 하나라도 맞지 않으면 api_node 가 lift_alarm 을 낸다.
+let liftAlarmId=null;
+function liftAlarmShow(a){
+  let el=$('liftAlarm');
+  if(!a){ if(el) el.remove(); liftAlarmId=null; return; }
+  if(liftAlarmId===a.id && el) return;
+  liftAlarmId=a.id;
+  if(!el){
+    el=document.createElement('div'); el.id='liftAlarm';
+    el.style.cssText='position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;'+
+                     'background:rgba(0,0,0,.55);padding:16px';
+    document.body.appendChild(el);
+  }
+  el.innerHTML='<div style="background:#2a1416;border:2px solid var(--bad);border-radius:12px;max-width:520px;'+
+    'width:100%;padding:20px;color:var(--fg)"><h2 style="color:var(--bad);margin:0 0 10px">⚠ 리프트 오류</h2>'+
+    '<p style="font-size:16px;line-height:1.5;margin:0 0 8px">'+a.message+'</p>'+
+    '<p style="color:var(--dim);margin:0 0 14px">근접센서(근접1~4): '+(a.sensors||[]).join(', ')+
+    ' · 1 = 링 가까움(내려감), 0 = 링 없음(올라감) · '+new Date(a.t*1000).toLocaleTimeString()+'</p>'+
+    '<button class="act" onclick="liftAlarmAck()">확인</button></div>';
+}
+async function liftAlarmAck(){
+  try{ await api('/lift/alarm/ack',{method:'POST'}); }catch(e){}
+  liftAlarmShow(null);
+}
+
 // ---------------------------------------------------------------- 주기 갱신
 async function refresh(){
   try{
     const [s,p,b]=await Promise.all([api('/chassis/status'),api('/chassis/pose'),
                                      api('/battery-state')]);
     status=s; pose=p; batt=b; estop=!!s.emergency_stop_pressed; mode=s.control_mode;
+    liftAlarmShow(s.lift_alarm);
     chip('cLink','연결됨','ok');
     chip('cMode', mode==='manual'?'수동':'자동', mode==='manual'?'warn':'');
     if($('mapMAuto')){

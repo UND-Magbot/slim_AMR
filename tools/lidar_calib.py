@@ -33,15 +33,18 @@ sys.path.insert(0, os.path.expanduser("~/ros2_ws/src/und_amr_bringup"))
 from und_amr_bringup import scan_icp   # noqa: E402
 
 D = math.degrees
-TOPICS = ("scan", "scan2")
+# 2026-12-04: 10/26 에는 라이다 토픽이 /scan, /scan2 였다. 지금은 /scan_front, /scan_rear 이고
+#   /scan 은 둘을 합친 것이라 그대로 쓰면 틀린다.
+TOPICS = ("scan_front", "scan_rear")
 W_TURN = 0.30
 V_LIN = 0.05
 DIST = 0.40
 # 차체 (도면 873.5 x 328.8). 라이다 좌표에서의 대략 사각형 — 두 라이다 모두 대각선
 # 모서리에 ±90도 돌려 달려 있어 자기 좌표에서는 같은 모양이다(대칭):
 #   차체 중심 ≈ (-0.135, +0.39), 긴 쪽이 라이다 y 축 방향.
-HALF_L, HALF_W = 0.4368, 0.1644
-BODY_C = (-0.135, 0.39)
+# 2026-12-04 새 차체 ±0.420 x ±0.153, 라이다 (±0.352, ±0.120) ±90도 → 라이다 좌표의 차체 중심 (-0.120, +0.352)
+HALF_L, HALF_W = 0.420, 0.153
+BODY_C = (-0.120, 0.352)
 SWEEP_R = 0.60
 STOP_MARGIN = 0.15
 
@@ -381,9 +384,9 @@ def analyze(steps):
             c_, s_ = math.cos(r["yaw"]), math.sin(r["yaw"])
             q = s[t]
             pts[t] = np.stack([r["x"] + c_ * q[:, 0] - s_ * q[:, 1], r["y"] + s_ * q[:, 0] + c_ * q[:, 1]], 1)
-        rel, fit, inl = scan_icp.icp(near(pts["scan2"])[::2], near(pts["scan"]), (0, 0, 0),
-                                     dst_n=scan_icp.normals(near(pts["scan"])))
-        print("== 확인: /scan2 를 /scan 에 맞추려면 (%+.1f, %+.1f)mm %+.2f도 더 옮겨야 함 (맞음 %.0f%%) — 0 에 가까울수록 좋다"
+        rel, fit, inl = scan_icp.icp(near(pts["scan_rear"])[::2], near(pts["scan_front"]), (0, 0, 0),
+                                     dst_n=scan_icp.normals(near(pts["scan_front"])))
+        print("== 확인: /scan_rear 를 /scan_front 에 맞추려면 (%+.1f, %+.1f)mm %+.2f도 더 옮겨야 함 (맞음 %.0f%%) — 0 에 가까울수록 좋다"
               % (rel[0] * 1000, rel[1] * 1000, D(rel[2]), inl * 100))
         result["_check"] = {"dx": rel[0], "dy": rel[1], "dyaw": rel[2], "inlier": inl}
     out = os.path.expanduser(time.strftime("~/projects/UND_AMR/logs/lidar_calib_%m%d_%H%M.json"))

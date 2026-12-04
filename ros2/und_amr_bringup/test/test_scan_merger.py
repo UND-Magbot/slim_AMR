@@ -13,7 +13,7 @@ def make():
     n.mount_r = 0.08
     n.blind_half, n.blind_r = math.radians(15.0), 0.60
     n.sh_min, n.sh_win, n.sh_rmax = math.radians(5.0), 3, 5.0
-    n.box = (-0.43675 - 0.045, 0.43675 + 0.045, 0.1644 + 0.045)
+    n.box = (-0.420 - 0.01, 0.420 + 0.045, 0.153 + 0.045)   # 2026-12-04 새 차체 (scan_merger 기본값과 같게, 뒤 여유 0.01)
     n.ext = {"laser_front": (0.407, 0.145, math.radians(91.4))}   # 앞 왼쪽, 왼쪽을 본다
     n._warned = set()
     return n

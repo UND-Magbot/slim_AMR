@@ -186,3 +186,100 @@ def test_range_max_beyond_obstacle_range_so_free_is_not_marked():
         n.on_depth(depth_image())
     m = n.out[-1]
     assert m.range_max - 1e-4 > n.max_range + 0.1
+
+
+# ---------------------------------------------------------------- 2026-12-04 바닥 턱 스캔
+def bump_node():
+    n = make_node()
+    n.max_range = 1.0
+    n.bump_h, n.bump_max_h, n.bump_frac, n.bump_min_pts = 0.02, 0.20, 0.5, 8
+    n.bump_x, n.bump_band = 0.48, 0.04
+    n.bump_hw, n.bump_hits = 0.5, 3
+    n.bhist = []
+    n.bout = []
+    n.bump_pub = type("P", (), {"publish": lambda self, m: n.bout.append(m)})()
+    return n
+
+
+def floor_pts(pitch_deg=0.0, noise=0.004, seed=0, spikes=0):
+    """로봇 앞 0.5~1.4m, 좌우 ±0.6m 바닥 점 (1cm 간격). pitch 만큼 앞이 내려간 바닥(차체 기움)."""
+    rng = np.random.default_rng(seed)
+    x, y = np.meshgrid(np.arange(0.50, 1.40, 0.01), np.arange(-0.60, 0.60, 0.01))
+    x, y = x.ravel(), y.ravel()
+    z = -math.tan(math.radians(pitch_deg)) * x + rng.normal(0, noise, x.size)
+    if spikes:                                    # 점 하나짜리 튐 (실측 최대 3.7cm)
+        i = rng.choice(x.size, spikes, replace=False)
+        z[i] += 0.037
+    return np.column_stack([x, y, z])
+
+
+def add_bump(P, x0, x1, y0, y1, h):
+    m = (P[:, 0] >= x0) & (P[:, 0] < x1) & (P[:, 1] >= y0) & (P[:, 1] < y1)
+    P = P.copy()
+    P[m, 2] += h
+    return P
+
+
+def test_bump_flat_noisy_tilted_floor_is_not_a_bump():
+    n = bump_node()
+    for pitch in (0.0, 1.0, -1.0, 2.0):
+        assert n.bump_cells(floor_pts(pitch, spikes=50), CAM[0], CAM[1]) == set()
+
+
+def test_bump_3cm_is_found_on_tilted_floor():
+    n = bump_node()
+    P = add_bump(floor_pts(1.5), 0.90, 1.00, -0.05, 0.05, 0.03)
+    cells = n.bump_cells(P, CAM[0], CAM[1])
+    assert cells and all(0.85 <= (c[0] + 0.5) * 0.05 <= 1.05 for c in cells)
+    assert all(-0.10 <= (c[1] + 0.5) * 0.05 <= 0.10 for c in cells)
+
+
+def test_bump_1cm_is_floor():
+    n = bump_node()
+    P = add_bump(floor_pts(), 0.90, 1.00, -0.05, 0.05, 0.01)
+    assert n.bump_cells(P, CAM[0], CAM[1]) == set()
+
+
+def test_bump_ignores_tall_things_and_rack_legs():
+    """렉 윗판(0.6~0.8m)은 띠 밖, 렉 다리(로봇 옆 x 0.3)는 로봇 앞이 아니다."""
+    n = bump_node()
+    P = floor_pts()
+    plate = np.column_stack([np.full(50, 0.9), np.linspace(-0.2, 0.2, 50), np.full(50, 0.7)])
+    leg = np.column_stack([np.full(60, 0.30), np.full(60, 0.33), np.linspace(0.0, 0.3, 60)])
+    assert n.bump_cells(np.vstack([P, plate, leg]), CAM[0], CAM[1]) == set()
+
+
+def test_bump_beyond_range_is_not_marked():
+    n = bump_node()
+    P = add_bump(floor_pts(), 1.35, 1.40, -0.05, 0.05, 0.05)     # 카메라 원점에서 0.9m 밖 — 안
+    P = np.vstack([P, np.column_stack([np.full(30, 1.60), np.zeros(30), np.full(30, 0.05)])])
+    cells = n.bump_cells(P, CAM[0], CAM[1])
+    assert all((c[0] + 0.5) * 0.05 < 1.5 for c in cells)
+
+
+def test_bump_scan_published_only_after_repeat_and_main_scan_unchanged():
+    """턱 스캔은 따로 나가고, 3장 연속 보인 턱만 낸다(bump_hits)."""
+    n = bump_node()
+    for _ in range(2):
+        n.on_depth(depth_image(box=(1.22, -0.1, 0.1, 0.10)))
+        assert not np.isfinite(np.asarray(n.bout[-1].ranges, float)).any()
+    n.on_depth(depth_image(box=(1.22, -0.1, 0.1, 0.10)))
+    r = np.asarray(n.bout[-1].ranges, dtype=float)
+    fin = r[np.isfinite(r)]
+    assert len(fin) and abs(fin.min() - (1.22 - CAM[0])) < 0.06
+    assert len(n.out) == 3                          # 기존 장애물 스캔도 그대로 나간다
+    n.on_depth(depth_image())                       # 치우면 다음 장에 비운다
+    assert not np.isfinite(np.asarray(n.bout[-1].ranges, float)).any()
+
+
+def test_bump_outside_corridor_is_ignored():
+    """로봇 앞 통로(|y| < 0.5) 밖은 안 본다 — 먼 옆쪽 바닥이 휘어 보인다(12/04 녹화)."""
+    n = bump_node()
+    P = add_bump(floor_pts(), 0.90, 1.00, 0.52, 0.60, 0.05)
+    assert n.bump_cells(P, CAM[0], CAM[1]) == set()
+
+
+def test_bump_off_by_default():
+    n = make_node()                                 # bump_pub 없음
+    n.on_depth(depth_image())
+    assert len(n.out) == 1

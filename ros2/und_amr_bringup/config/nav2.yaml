@@ -203,16 +203,20 @@ behavior_server:
 global_costmap:
   global_costmap:
     ros__parameters:
-      update_frequency: 1.0
+      # 2026-12-04 1.0 -> 2.0: 아래 camera_bump_layer(카메라 1m 앞 낮은 턱)가 경로 검사(IsPathValid 2Hz)에
+      #   빨리 닿게. 0.25m/s 에서 확인 0.2 + 지도 1.0 + 검사 0.5 = 1.7초(0.4m) -> 1.2초(0.3m).
+      update_frequency: 2.0
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_footprint
       transform_tolerance: 0.3
-      # 차체 873.5 x 328.8 (2026-10-23 변경), 구동축이 정중앙이라 앞뒤 437mm 씩.
+      # 2026-12-04 새 차체: 바퀴 중심에서 앞 419.7(머리 덮개) / 뒤 419(충전 접점), 최대 폭 305(포스트)
+      #   -> ±0.420 x ±0.153 (도면 img/스크린샷 2026-12-04 1124*.png).
+      # 예전: 차체 873.5 x 328.8 (2026-10-23 변경), 구동축이 정중앙이라 앞뒤 437mm 씩.
       # (예전 870 x 270: [[0.435, 0.135], ...])
       # ⚠ 2026-11-16 반지름 0.45m 원(11/13)은 되돌림: 폭 91cm 보다 좁은 통로에는 경로가 아예 안 나와
       #   test2(폭 약 78cm 통로, 한쪽 벽 0.28m)로 "시작/목표가 장애물 안" 실패. 원래 직사각형 + 여유 0.05.
-      footprint: "[[0.437, 0.165], [0.437, -0.165], [-0.437, -0.165], [-0.437, 0.165]]"
+      footprint: "[[0.420, 0.153], [0.420, -0.153], [-0.420, -0.153], [-0.420, 0.153]]"
       # ⚠ 2026-10-26: 새 지도로 첫 주행에서 우회전 때 벽에 바짝 붙어 RPP 가 '앞에 충돌'
       #   175번 -> 진행 없음으로 실패(사용자: "우회전 할 때 너무 바짝 붙어서"). 경로 계획은
       #   w_traversal_cost 0 이라 모서리 안쪽에 붙고(10/02 S자 대책), 차체 폭이 270 -> 329mm
@@ -226,7 +230,7 @@ global_costmap:
       footprint_padding: 0.02
       resolution: 0.05
       track_unknown_space: true
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      plugins: ["static_layer", "obstacle_layer", "camera_bump_layer", "inflation_layer"]
 
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
@@ -245,9 +249,39 @@ global_costmap:
           clearing: True
           marking: True
           data_type: "LaserScan"
+          # 2026-12-04 inf(그 방향에 점 없음)도 빈 곳으로 보고 지운다. scan_merger 는 빈 칸을 inf 로 내는데
+          #   기본(False)이면 그 방향은 아무것도 안 지워, 렉을 들고 다닐 때 함께 움직이는 렉 점이 남긴 자국이
+          #   로봇 둘레에 쌓였다(3차 시나리오: 지도 벽 1칸 자리에 주행 지도 654칸 -> RPP '앞에 충돌' 멈칫).
+          #   inf 는 range_max(40m) 로 바뀌어 obstacle_max_range 밖이라 표시는 안 되고 지우기만 한다.
+          inf_is_valid: True
           raytrace_max_range: 8.0
           raytrace_min_range: 0.0
           obstacle_max_range: 6.0
+
+      # 2026-12-04 바닥 낮은 턱 (사용자: "바닥 라이다로 인식이 안되서 바닥에 볼록튀어나온곳으로 계속 갈려고
+      #   하는데" → 카메라 방식). 아래 카메라 camera_obstacles 의 턱 스캔(/camera/floor_bump_scan):
+      #   로봇 앞 통로(|y|<0.5) 카메라 1m 안, 맞춘 바닥면 위 2~20cm 가 칸의 절반 넘는 곳, 3장 연속.
+      #   ⚠ 10/30 에 카메라를 여기서 뺀 이유(렉 윗판 · 가구 같은 높은 물체가 경로를 휨)는 높이 띠
+      #     (20cm 아래)로 피한다. 주행 지도(RPP)·충돌 감시는 그대로 — 경로만 턱을 돌아 짠다.
+      #   따로 층이라 라이다 층과 서로 지우지 않는다. 카메라가 끊기면 이 층만 멈춘다.
+      #   raytrace_min_range 0.20: 카메라 원점(base x 0.397) 바로 앞은 안 보이는 곳이라,
+      #     다가가며 그 칸이 시야 밖이 될 때 뒤쪽 바닥 빔이 턱 표시를 지우지 않게.
+      #     지나간 자리는 차체 밑 지우기(footprint_clearing)로 지워진다.
+      camera_bump_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: bump
+        bump:
+          topic: /camera/floor_bump_scan
+          data_type: "LaserScan"
+          marking: True
+          clearing: True
+          inf_is_valid: True
+          max_obstacle_height: 2.0
+          obstacle_max_range: 1.0
+          obstacle_min_range: 0.0
+          raytrace_max_range: 1.0
+          raytrace_min_range: 0.20
 
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
@@ -278,7 +312,7 @@ local_costmap:
       # ⚠ 2026-11-16 0.05 -> 0.025: 좁은 곳(한쪽 5cm)에서 RPP 충돌 검사가 칸 크기(±2.5cm)에 뭉개지지 않게.
       #   실행 중에는 안 바뀐다 — bringup 재시작 때 반영. (전역 지도는 /map_nav 해상도 0.05 를 따른다)
       resolution: 0.025
-      footprint: "[[0.437, 0.165], [0.437, -0.165], [-0.437, -0.165], [-0.437, 0.165]]"
+      footprint: "[[0.420, 0.153], [0.420, -0.153], [-0.420, -0.153], [-0.420, 0.153]]"
       # ⚠ 2026-11-11 camera_layer 는 뺐다 — 카메라는 collision_monitor 로 간다(아래).
       #   주행 지도에 넣으면 RPP 가 '앞에 충돌'로 목표를 포기해 손을 잠깐 대도 이동이
       #   '실패'가 됐고, 지도 갱신(5Hz)을 거쳐 반응이 느렸다(사용자: "반응속도가 너무 느려").
@@ -294,6 +328,11 @@ local_costmap:
           clearing: True
           marking: True
           data_type: "LaserScan"
+          # 2026-12-04 inf(그 방향에 점 없음)도 빈 곳으로 보고 지운다. scan_merger 는 빈 칸을 inf 로 내는데
+          #   기본(False)이면 그 방향은 아무것도 안 지워, 렉을 들고 다닐 때 함께 움직이는 렉 점이 남긴 자국이
+          #   로봇 둘레에 쌓였다(3차 시나리오: 지도 벽 1칸 자리에 주행 지도 654칸 -> RPP '앞에 충돌' 멈칫).
+          #   inf 는 range_max(40m) 로 바뀌어 obstacle_max_range 밖이라 표시는 안 되고 지우기만 한다.
+          inf_is_valid: True
           raytrace_max_range: 6.0
           raytrace_min_range: 0.0
           obstacle_max_range: 4.0
@@ -410,7 +449,9 @@ collision_monitor:
       #   FootprintApproach(2초 앞 차체 투영)가 따로 막는다. 앞 0.60 · 뒤 -0.50 은 그대로.
       # ⚠ 2026-11-16 ±0.195 -> ±0.18 (옆 여유 3 -> 1.5cm): 한쪽 5cm 남는 좁은 곳을 다녀야 한다(사용자).
       #   실행 중 param set 은 안 먹는다 — bringup 재시작 때 반영.
-      points: [0.60, 0.18, 0.60, -0.18, -0.50, -0.18, -0.50, 0.18]
+      # 2026-12-04 새 차체(±0.420 x ±0.153): 차체 바깥 여유(앞 16.3 · 뒤 6.3 · 옆 1.5cm)를 그대로 두고
+      #   [0.60, ±0.18, -0.50] -> [0.583, ±0.168, -0.482].
+      points: [0.583, 0.168, 0.583, -0.168, -0.482, -0.168, -0.482, 0.168]
       action_type: "stop"
       max_points: 5           # 잡음 몇 점으로 서지 않게. 5점 이상일 때만
       visualize: True

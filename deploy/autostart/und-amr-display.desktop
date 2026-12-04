@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=UND AMR 안내 화면
+Comment=로봇 모니터에 이동 안내 화면(/display)을 전체 화면으로 띄운다
+Exec=/home/und_amr1/projects/UND_AMR/tools/display_kiosk.sh
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5

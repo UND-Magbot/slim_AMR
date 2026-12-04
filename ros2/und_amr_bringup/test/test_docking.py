@@ -1,5 +1,7 @@
 # 2026-11-13 차체 반폭 0.135 -> 0.1644 (10/26 차체 변경 반영). 시험이 보려는 여유(37mm 등)가
 # 그대로 되게 clearance_width 를 +58.8mm (0.344->0.4028, 0.358->0.4168, 0.330->0.3888).
+# 2026-12-04 새 차체 반폭 0.1644 -> 0.153, 반길이 0.43675 -> 0.420. 같은 원칙으로 clearance_width 를
+# -22.8mm (0.4028->0.3800, 0.4168->0.3940, 0.3888->0.3660).
 """소형 렉 진입 회귀시험. ROS 노드·모터를 기동하지 않고 실제 메서드를 호출한다."""
 import math
 import json
@@ -63,11 +65,13 @@ def test_axis_error_is_independent_of_robot_heading(dock, heading, world_yaw):
     assert axis_lat == pytest.approx(dock._job_axis_off(rp, cart)[1])
     # 네 모서리를 직접 렉 축으로 투영한 실제 반폭을 과소평가하면 안 된다.
     projected = []
-    for x in [-0.435, 0.435]:
-        for y in [-0.135, 0.135]:
+    # 2026-12-04 예전 숫자(0.435 / 0.135) 대신 코드의 차체 반길이 · 반폭을 쓴다
+    L, W = dock.JOB_HALF_L, dock.JOB_HALF_W
+    for x in [-L, L]:
+        for y in [-W, W]:
             a = math.pi + math.radians(heading)
             projected.append(abs(0.025 + x*math.sin(a) + y*math.cos(a)))
-    assert corner + 0.135 >= max(projected) - 1e-12
+    assert corner + W >= max(projected) - 1e-12
 
 
 def test_heading_can_hide_unsafe_axis_offset(dock):
@@ -177,7 +181,7 @@ def test_correction_budget_uses_base_radius_and_remaining_distance(dock):
 
 def test_caster_clearance_is_separate_from_detection_width(dock):
     # 가상 실측값. 실제 렉의 측정 결과가 아니다.
-    spec = {"width": 0.423, "depth": 0.566, "clearance_width": 0.3888}
+    spec = {"width": 0.423, "depth": 0.566, "clearance_width": 0.3660}
     dock._cart_spec = lambda _: spec
     assert dock._job_free("ls_origin") == pytest.approx(0.030)
     dock.leg_radius = 0.040
@@ -521,7 +525,7 @@ def test_exit_between_legs_uses_near_limit_and_stops_on_envelope(dock):
     assert abs(dock.sent[-1].angular.z) <= dock._job_gains()["w_near"] + 1e-9
     _exit_setup(dock, (0.3, 0.065, 0.0))    # 여유 44mm 를 크게 넘는다
     dock._cart_spec = lambda _: {"width": 0.423, "depth": 0.566,
-                                 "clearance_width": 0.4168}
+                                 "clearance_width": 0.3940}
     dock._job_exiting()
     assert dock.job["state"] == "failed"
 
@@ -553,7 +557,7 @@ def test_exit_envelope_uses_only_legs_beside_body(dock):
 
 def test_exit_tolerates_brief_kick_but_stops_on_sustained_or_large(dock):
     dock._cart_spec = lambda _: {"width": 0.423, "depth": 0.566,
-                                 "clearance_width": 0.4168}
+                                 "clearance_width": 0.3940}
     _exit_setup(dock, (0.3, 0.050, 0.0))      # 44mm 여유를 6mm 넘음
     dock._exit_jam = 0
     dock._exit_fix_n = dock.JOB_EXIT_FIX_MAX   # 방향 맞춤을 다 썼다
@@ -678,7 +682,7 @@ def test_stop_distance_uses_base_decel(dock):
 def test_lidar_entry_check_needs_two_distinct_scans(dock):
     # 2026-09-28: 라이다 한 장이 2mm 넘은 것으로 다리 사이에서 멈췄다.
     dock._cart_spec = lambda _: {"width": 0.423, "depth": 0.566,
-                                 "clearance_width": 0.4028}
+                                 "clearance_width": 0.3800}
     dock._job_retry_or_fail = lambda why, inside=False: dock.job.update(
         state="failed")
     dock._lidar_jam = (0, None)
@@ -700,9 +704,10 @@ def test_lidar_entry_check_needs_two_distinct_scans(dock):
 def test_preflip_creeps_forward_then_finishes(dock):
     # 2026-09-28: 도킹 끝에 조금 앞으로 가서 캐스터를 미리 뒤집는다.
     dock._cart_spec = lambda _: {"width": 0.423, "depth": 0.566,
-                                 "clearance_width": 0.4028}
+                                 "clearance_width": 0.3800}
     dock._job_cart = (-0.5, 0.0, 0.0)            # 로봇이 렉 중앙(뒤로 들어옴)
     dock._job_pose = lambda frame="map": (-0.5, 0.0, math.pi)
+    dock.JOB_PREFLIP_M = 0.04                     # 12/04 기본 0(꺼짐) — 기능 자체를 시험
     dock._job_preflip_start()
     assert dock.job["state"] == "preflip"
     for _ in range(int(dock.JOB_PREFLIP_SETTLE_S * dock.JOB_HZ) + 1):
@@ -728,9 +733,10 @@ def test_leg_envelope_at_center_uses_leg_lever(dock):
 def test_preflip_holds_heading_through_radius_free_path(dock):
     # 2026-09-28: 뒤집기 중 캐스터가 돌리면 반대로 받아친다(반경 제한 없이).
     dock._cart_spec = lambda _: {"width": 0.423, "depth": 0.566,
-                                 "clearance_width": 0.4028}
+                                 "clearance_width": 0.3800}
     dock._job_cart = (-0.5, 0.0, 0.0)
     dock._job_pose = lambda frame="map": (-0.5, 0.0, math.pi + math.radians(3))
+    dock.JOB_PREFLIP_M = 0.04                     # 12/04 기본 0(꺼짐) — 기능 자체를 시험
     dock._job_preflip_start()
     for _ in range(int(dock.JOB_PREFLIP_SETTLE_S * dock.JOB_HZ) + 2):
         dock._job_preflip()
@@ -764,7 +770,7 @@ def test_retry_in_front_backs_off_along_axis_then_reenters(dock):
 def test_exit_kick_stops_straightens_and_resumes(dock):
     # 2026-09-28 B안: 나오다 튀면 멈추고 제자리에서 축에 맞춘 뒤 이어 간다.
     dock._cart_spec = lambda _: {"width": 0.423, "depth": 0.566,
-                                 "clearance_width": 0.4028}
+                                 "clearance_width": 0.3800}
     _exit_setup(dock, (0.0, 0.0, math.radians(8.0)))   # 한가운데 8도 튐
     dock._exit_jam = 0
     dock._exit_fix_n = 0
@@ -839,7 +845,7 @@ def test_rear_right_protrusion_shifts_left_and_shrinks_margin(dock):
     dock._cart_spec = lambda _: {"width": 0.423, "depth": 0.566,
                                  "clearance_width": 0.358, "center_offset": 0.0}
     assert dock._job_center_offset() == pytest.approx(0.009)
-    assert dock._job_free("ls_origin") == pytest.approx(0.179 - 0.1644 - 0.009)
+    assert dock._job_free("ls_origin") == pytest.approx(0.179 - dock.JOB_HALF_W - 0.009)
     # 렉 축 위에 정확히 있으면(라이다 축 좌우 0) 축 좌우는 +9mm = 오른쪽에 있다고 보고 왼쪽으로 간다
     r = {"forward": -1.0, "lateral": 0.0, "yaw": 0.0}
     _, axis_lat, _ = dock._job_entry_geometry(r)

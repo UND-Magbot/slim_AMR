@@ -32,8 +32,12 @@ def _turn_node(ApiNode, mode="open", lift="bottom"):
 
 def test_open_poi_without_rack_turns_faster(ApiNode):
     assert _turn_node(ApiNode)._turn_wmax() == ApiNode.TURN_W_OPEN_NORACK
-    assert _turn_node(ApiNode, lift="top")._turn_wmax() == ApiNode.NP_TURN_W       # 렉
-    assert _turn_node(ApiNode, lift=None)._turn_wmax() == ApiNode.NP_TURN_W        # 모름
+    # 2026-12-04 RACK_SAME_SPEED: 렉을 들어도(또는 모름) 열린 POI 에서는 같은 속도
+    assert _turn_node(ApiNode, lift="top")._turn_wmax() == ApiNode.TURN_W_OPEN_NORACK   # 렉
+    assert _turn_node(ApiNode, lift=None)._turn_wmax() == ApiNode.TURN_W_OPEN_NORACK    # 모름
+    n0 = _turn_node(ApiNode, lift="top")
+    n0.RACK_SAME_SPEED = False                                                      # 예전 동작
+    assert n0._turn_wmax() == ApiNode.NP_TURN_W
     assert _turn_node(ApiNode, mode="narrow")._turn_wmax() == ApiNode.NP_TURN_W    # 좁은 곳
     n = _turn_node(ApiNode)
     n._np_turning = False

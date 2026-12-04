@@ -119,12 +119,13 @@ def test_reverse_entry_hands_over_to_arrival_turn(ApiNode):
 
 def test_goes_to_far_side_when_no_room_to_turn_inside(ApiNode):
     import numpy as np
-    # 폭 0.92m 통로(벽 y=±0.46, 차체 외접 0.467 보다 좁음) - 180도 돌 공간 없음 -> 반대편 앞 자리로.
+    # 폭 0.88m 통로(벽 y=±0.44, 차체 외접 0.447 보다 좁음) - 180도 돌 공간 없음 -> 반대편 앞 자리로.
+    # 2026-12-04 새 차체(외접 0.467 -> 0.447)라 예전 벽 ±0.46 에서는 돌 수 있게 됨 -> ±0.44
     poi = {"name": "좁은", "x": 2.0, "y": 0.0, "yaw": math.pi}
     n = make(ApiNode, (1.0, 0.0, 0.0), poi)
     n._np["entry"] = dict(poi, yaw=0.0)
     xs = np.linspace(-1.0, 1.4, 120)
-    walls = np.r_[np.c_[xs, np.full_like(xs, 0.46)], np.c_[xs, np.full_like(xs, -0.46)]]
+    walls = np.r_[np.c_[xs, np.full_like(xs, 0.44)], np.c_[xs, np.full_like(xs, -0.44)]]
     n._obstacle_pts = lambda: walls          # 로봇(1,0,0) 기준 = 세계 기준 -1m
     n._np_lidar_pts = lambda: walls          # 입구 사전 판단은 라이다만 본다
     n._np_pre_pose = lambda q: (q["x"] - math.cos(q["yaw"]), q["y"] - math.sin(q["yaw"]), q["yaw"], 1.0)

@@ -664,8 +664,9 @@ def test_sweep_ignores_close_front_object_that_rotation_does_not_touch(ApiNode):
     n = ApiNode.__new__(ApiNode)
     pts = np.array([[0.55, 0.0]] * 5)
     assert n._sweep_hits(pts, math.radians(90)) == 0
-    # 오른쪽 앞 모서리 옆(0.40, -0.25)은 왼쪽으로 돌면 멀어지고, 오른쪽으로 돌면 쓸린다
-    pts = np.array([[0.40, -0.25]] * 5)
+    # 오른쪽 앞 모서리 옆은 왼쪽으로 돌면 멀어지고, 오른쪽으로 돌면 쓸린다
+    # 2026-12-04 새 차체 모서리(0.420, -0.153) 기준 같은 자리(뒤 3.7 · 바깥 8.6cm): 예전 (0.40, -0.25)
+    pts = np.array([[0.383, -0.239]] * 5)
     assert n._sweep_hits(pts, math.radians(60)) == 0
     assert n._sweep_hits(pts, math.radians(-60)) == 5
 
@@ -676,12 +677,12 @@ def test_spin_plan_turns_the_free_way_or_backs_off(ApiNode):
     n = ApiNode.__new__(ApiNode)
     # 오른쪽 앞 모서리 옆이 막힘: 오른쪽 90도도, 왼쪽 270도(결국 그 자리를 지남)도 막힘
     #   -> 뒤로 빠진 뒤 오른쪽 90도
-    n._obstacle_pts = lambda: np.array([[0.40, -0.25]] * 5)
+    n._obstacle_pts = lambda: np.array([[0.383, -0.239]] * 5)     # 2026-12-04 새 차체 모서리 옆 (예전 0.40, -0.25)
     p = n._spin_plan(math.radians(-90))
     assert p["dir"] == -1.0 and p["move"] < 0
     # (직사각형은 180도 대칭이라 180도 넘게 도는 반대쪽은 원 전체를 쓸어, 짧은 쪽이 막히면 반대쪽도 막힌다)
     # 앞 양쪽 모서리가 다 막히면 뒤로 빠졌다 돈다 (뒤는 비어 있음)
-    n._obstacle_pts = lambda: np.array([[0.40, -0.25]] * 5 + [[0.40, 0.25]] * 5)
+    n._obstacle_pts = lambda: np.array([[0.383, -0.239]] * 5 + [[0.383, 0.239]] * 5)
     p = n._spin_plan(math.radians(-90))
     assert p is not None and p["move"] < 0
     # 사방이 막히면 None
@@ -996,3 +997,111 @@ def test_route_without_lift_never_lifts(ApiNode):
     assert n.calls[-1] == ("goto", "1")
     n.nav_state = "done"; n._route_tick()                   # 1회 끝
     assert n.lifts == [] and n.route["state"] == "done"
+
+
+# ---------------------------------------------------------------- 2026-12-04 서 있는 자리 출발도 경로 앞 점을 본다
+def _mk_aim(ApiNode, v=0.0, plan=None):
+    """빠져나오기 없이 서 있는(또는 움직이는) 자리에서 출발하는 노드. plan = _depart_plan_request 반환값."""
+    import threading
+    import types
+    n = ApiNode.__new__(ApiNode)
+    n.lock = threading.Lock()
+    n.estop = False
+    n.nav_seq = 5
+    n.NAV_WATCH_HZ = 20.0
+    n.tmr = []
+
+    class T:                                       # rclpy 타이머 흉내 (cancel 있음)
+        def __init__(self, cb):
+            self.cb = cb
+
+        def __call__(self):
+            self.cb()
+
+        def cancel(self):
+            pass
+
+    n.create_timer = lambda p, cb: n.tmr.append(T(cb)) or n.tmr[-1]
+    n.destroy_timer = lambda t: n.tmr.remove(t) if t in n.tmr else None
+    n.get_logger = lambda: types.SimpleNamespace(info=lambda *a: None, warn=lambda *a: None)
+    n.tw = types.SimpleNamespace(linear=types.SimpleNamespace(x=v), angular=types.SimpleNamespace(z=0.0))
+    n.odom = types.SimpleNamespace(twist=types.SimpleNamespace(twist=n.tw))
+    n.tf_pose = lambda *a: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    n.sp_out_plan = lambda *a: None
+    n.requests = []
+    n._depart_plan_request = lambda *a, **k: n.requests.append(a) or plan
+    return n
+
+
+def test_standing_departure_asks_path_then_aims_along_it(ApiNode):
+    """16:03 충전소 도킹: 목표 점 일직선 위 6cm 앞 물체를 마주 보고 돌아 막혔다 -> 경로 0.6m 앞 점을 본다."""
+    path = [(0.0, 0.0)] + [(0.1 * k, -0.1 * k) for k in range(1, 20)]      # 오른쪽 45도로 비켜 감
+    pl = {"done": True, "path": path}
+    n = _mk_aim(ApiNode, plan=pl)
+    ok, msg = n._nav_dispatch("g", 5, 0.0, 3.0, 0.0, True)                 # 목표는 왼쪽 90도
+    assert ok and "경로를 확인" in msg and len(n.requests) == 1 and len(n.tmr) == 1
+    got = []
+    n._nav_dispatch = lambda *a: got.append((a, n._depart_aim, n._aim_done))
+    n.tmr[0]()
+    assert len(got) == 1 and got[0][2] is True
+    ax, ay = got[0][1]
+    assert ax > 0.4 and ay < -0.4                                          # 경로 쪽 (목표 점 아님)
+    assert n.tmr == [] and n._depart_aim is None and n._aim_done is False
+
+
+def test_standing_departure_falls_back_to_goal_when_no_path(ApiNode):
+    n = _mk_aim(ApiNode, plan={"done": True, "path": None})
+    n._nav_dispatch("g", 5, 0.0, 3.0, 0.0, True)
+    got = []
+    n._nav_dispatch = lambda *a: got.append(n._depart_aim)
+    n.tmr[0]()
+    assert got == [None]                                                   # 예전대로 목표 점
+
+
+def test_standing_departure_waits_for_path_at_most_plan_max(ApiNode):
+    import time
+    n = _mk_aim(ApiNode, plan={"done": False, "path": None, "res_f": None,
+                               "goal_f": type("F", (), {"done": lambda self: False})()})
+    n._nav_dispatch("g", 5, 0.0, 3.0, 0.0, True)
+    got = []
+    n._nav_dispatch = lambda *a: got.append(n._depart_aim)
+    n.tmr[0]()
+    assert got == []                                                       # 아직 기다림
+    pl, *rest, t0 = n._aim_wait
+    n._aim_wait = (pl, *rest, t0 - n.OUT_PLAN_MAX_S - 0.1)
+    n.tmr[0]()
+    assert got == [None] and n.tmr == []
+
+
+def test_moving_departure_does_not_wait_for_path(ApiNode):
+    """달리던 중 목표가 바뀌면 세우지 않는다 — 경로를 묻지 않고 예전대로."""
+    n = _mk_aim(ApiNode, v=0.2, plan={"done": True, "path": [(0, 0), (1, 0)]})
+    n.depart_mode = "nav2"
+    seen = []
+    n._depart_ok = lambda x, y, turn=True, aim=None: seen.append(aim) or None
+    n._nav_send = lambda g, seq: None
+    n._slow_start = lambda: None
+    ok, msg = n._nav_dispatch("g", 5, 0.0, 3.0, 0.0, True)
+    assert ok and n.requests == [] and n.tmr == [] and seen == [(0.0, 3.0)]
+
+
+def test_stop_while_waiting_for_path_drops_it(ApiNode):
+    n = _mk_aim(ApiNode, plan={"done": True, "path": [(0, 0), (1, 0)]})
+    n._nav_dispatch("g", 5, 0.0, 3.0, 0.0, True)
+    got = []
+    n._nav_dispatch = lambda *a: got.append(a)
+    n.nav_seq += 1                                                         # 정지 · 새 목표
+    n.tmr[0]()
+    assert got == [] and n.tmr == []
+
+
+def test_after_out_does_not_ask_again(ApiNode):
+    """빠져나온 뒤(_sp_out_done)는 이미 경로를 봤다 — 다시 묻지 않는다."""
+    n = _mk_aim(ApiNode, plan={"done": True, "path": [(0, 0), (1, 0)]})
+    n._sp_out_done = True
+    n.depart_mode = "nav2"
+    n._depart_ok = lambda x, y, turn=True, aim=None: None
+    n._nav_send = lambda g, seq: None
+    n._slow_start = lambda: None
+    n._nav_dispatch("g", 5, 0.0, 3.0, 0.0, True)
+    assert n.requests == [] and n.tmr == []

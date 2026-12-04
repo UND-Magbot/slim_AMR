@@ -93,6 +93,8 @@ def generate_launch_description():
                  'scan_frame': 'camera_obstacle_frame',
                  'fov_deg': 180.0,
                  'every': 2,
+                 # 2026-12-04 바닥 낮은 턱 -> nav2 경로 계획 지도 camera_bump_layer (아래 카메라만)
+                 'bump_topic': '/camera/floor_bump_scan',
              }],
              condition=IfCondition(use_camera)),
         # 정면 D435i (1.0m, 수평): 아래 카메라 위로 지나가는 높이(손 · 책상 · 선반).

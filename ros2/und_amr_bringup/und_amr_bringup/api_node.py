@@ -93,6 +93,11 @@ from ament_index_python.packages import get_package_share_directory
 from und_amr_bringup.web_ui import PAGE
 from und_amr_bringup.charger_dock import ChargerDockMixin
 from und_amr_bringup.narrow_poi import NarrowPoiMixin
+from und_amr_bringup.sound_test import SoundTestMixin
+from und_amr_bringup.hw_inputs import HwInputsMixin
+from und_amr_bringup.rack_carry import RackCarryOutMixin, RackCarryBodyMixin
+from und_amr_bringup.display_status import DisplayMixin
+from und_amr_bringup.display_ui import DISPLAY_PAGE
 from und_amr_bringup import scan_icp
 
 API_VERSION = "0.1.0"
@@ -102,7 +107,7 @@ def wrap_pi(d):
     return math.atan2(math.sin(d), math.cos(d))
 
 
-class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
+class ApiNode(HwInputsMixin, RackCarryOutMixin, RackCarryBodyMixin, DisplayMixin, ChargerDockMixin, NarrowPoiMixin, SoundTestMixin, Node):
 
     def __init__(self):
         super().__init__("api_node")
@@ -227,6 +232,17 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         self.bat_hist = deque(maxlen=self.BAT_HIST_MAX)
         self._bat_hist_load()
         self.create_subscription(StringMsg, "/battery_detail", self._on_bat, 10)
+        # 외부 입력: 근접센서 4 · ESTOP · 전원/소리 버튼 핀 레벨 (base_node /io_state, 2026-12-04)
+        self.io = None
+        self.io_t = 0.0
+        self.io_log = deque(maxlen=30)
+        # ESTOP 버튼(estop_hw)과 웹 비상정지(estop_sw)는 따로 — estop = 둘 중 하나 (hw_inputs.py)
+        self.estop_hw = False
+        self.estop_sw = False
+        self._hw_resume = None
+        self._hw_task = None
+        self.create_subscription(StringMsg, "/io_state", self._on_io, 10)
+        self.sound_apply_saved_mute()      # 소리 버튼으로 꺼 둔 상태면 그대로
         # 리프팅 상태 (base_node /lift_state, 2026-10-07)
         self.lift = None
         self.lift_t = 0.0
@@ -282,6 +298,8 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         #   죽어 화면이 새로고침됐다(사용자: "도킹 넣으면 새로고침되는데"). 처음부터 둔다.
         self.nav_seq = getattr(self, "nav_seq", 0)
         self.cleave = {"state": "idle"}
+        self.rco = {"state": "idle"}           # 렉 든 채 나오기 (rack_carry.py)
+        self._carry_init()                     # 렉 든 동안 다리 빼기 · 차체 넓히기 (rack_carry.py)
         self.create_timer(1.0 / self.CD_HZ, self._cdock_tick)
         # 도착 뒤 방향만 제자리에서 맞춘다. 맵 기준 닫힌 루프로 돈다.
         self._turning = False
@@ -1488,6 +1506,7 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         return {
             "control_mode": mode,
             "emergency_stop_pressed": estop,
+            "lift_alarm": getattr(self, "lift_alarm", None),   # 리프트 근접센서 불일치 팝업 (2026-12-04)
             "motors_ok": not any_err and bool(motors),
             "motors": motors,
             "lift": lift,
@@ -1534,6 +1553,32 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
     BAT_LIMITS = {"over_v": 29.47, "under_v": 21.70, "chg_a": 100.0,
                   "dis_a": 70.0, "hot_c": 50.0, "cold_c": 2.0}
 
+    def _on_io(self, m):
+        try:
+            d = json.loads(m.data)
+        except (ValueError, TypeError):
+            return
+        with self.lock:
+            prev = {q["pin"]: q["level"] for q in (self.io or {}).get("pins", [])}
+            for q in d.get("pins", []):
+                if q["pin"] in prev and prev[q["pin"]] != q["level"]:
+                    self.io_log.appendleft({"t": time.time(), "pin": q["pin"], "name": q["name"],
+                                            "from": prev[q["pin"]], "to": q["level"]})
+            self.io = d
+            self.io_t = time.time()
+        self._hw_io_edges(prev, {q["pin"]: q["level"] for q in d.get("pins", [])})
+
+    def io_status(self):
+        """GET /io — 외부 입력 핀 레벨(0/1)과 최근 변화. 1단계: 읽어서 보여 주기만 한다."""
+        with self.lock:
+            d, t, log = self.io, self.io_t, list(self.io_log)
+        age = time.time() - t if t else None
+        return {"ok": d is not None and age is not None and age < 5.0,
+                "age_s": None if age is None else round(age, 1),
+                "pins": (d or {}).get("pins", []), "log": log,
+                "lift_sensor": self.lift_sensor(),
+                "note": "ESTOP · 버튼: 누르면 1. 근접센서: 링 가까움(리프트 내려감) 1, 링 없음(올라감) 0."}
+
     def _on_bat(self, m):
         try:
             d = json.loads(m.data)
@@ -1550,9 +1595,13 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
             return
         with self.lock:
             was = self.lift in self.LIFT_LOADED
+            before = self.lift
             self.lift = d.get("state")
             self.lift_t = time.time()
             now = self.lift in self.LIFT_LOADED
+        if self.lift != before:
+            self.hw_lift_done(self.lift)        # 끝나면 근접센서로 확인 (hw_inputs.py, 2026-12-04)
+        self._carry_on_lift(self.lift)          # 렉 다리 · 차체 크기 (rack_carry.py, 2026-12-04)
         if was != now and self.nav_cli.server_is_ready():
             self._speed_sent = self._speed_push(self._speed_eff())
 
@@ -3035,12 +3084,16 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
     # ⚠ 예전 값 250mm 는 들어갈 수 없는 값이었다. 차체 반폭 135mm,
     #   다리 사이 반폭 287mm(lg_custom) 라 한쪽 여유가 152mm 다.
     #   250mm 어긋난 채로 들어가면 반드시 닿는다(2026-09-21).
-    JOB_LAT_MAX     = 0.10
+    # 2026-12-04 0.10 -> 0.15 사용자: "살짝벗어나도 거기서 진행하면되지않아?". 대차1(standoff 1.8m) 계산값은
+    #   조향 거리 0.83m, 최소 반경 0.5m -> 지울 수 있는 양 344mm x JOB_LAT_SAFE 0.75 = 258mm 인데 이 상한이
+    #   100mm 로 막았다. 진입 중 모서리 · 여유 검사는 매 주기 그대로 돈다.
+    JOB_LAT_MAX     = 0.15
     # 차체 반폭·반길이. nav2.yaml 의 footprint 와 같아야 한다.
     # ⚠ 2026-11-13 반폭 0.135 -> 0.1644: 10/26 차체 변경(폭 270 -> 328.8mm)이 여기 안 들어가
     #   있었다(nav2 footprint 는 0.165). ls_origin(통과 폭 344mm)이면 한쪽 여유가 37mm 가 아니라
     #   7.6mm 다 — 진입 중 좌우 보정 한도(_job_free x JOB_LAT_SAFE)가 그만큼 작아진다.
-    JOB_HALF_W      = 0.1644
+    # 2026-12-04 새 차체 최대 폭 305mm(포스트) -> 0.153 (nav2 footprint 와 같게)
+    JOB_HALF_W      = 0.153
     # ⚠ 2026-11-13 오른쪽 뒤 라이다가 차체 옆면 밖으로 튀어나와(약 18mm 로 가정 — 실측 아님) 렉 판
     #   높이(~200mm, 라이다 스캔면 201.5mm)에서 차체가 오른쪽 뒤만 넓다. 정렬 +3mm 로 잘 들어가고도
     #   '뒤에서 걸림' — 라이다 쪽(사용자 확인). 사용자 결정 "왼쪽으로 치우쳐 들어가기": 진입 줄을
@@ -3048,7 +3101,8 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
     # 2026-11-13 사용자: 라이다는 날개 밖으로 안 나온다 -> 0. 오른쪽이 걸린 것은 렉 쪽 비대칭
     #   (carts.yaml center_offset 7mm, 9/28 기록) 으로 본다.
     JOB_REAR_R_PROTRUDE = 0.0
-    JOB_HALF_L      = 0.43675
+    # 2026-12-04 새 차체: 바퀴 중심에서 앞 419.7 / 뒤 419 -> 0.420 (예전 0.43675)
+    JOB_HALF_L      = 0.420
     # 진입 조향이 지울 수 있다고 계산된 양 중 이 비율까지만 허용한다.
     # 다 쓰면 조금만 모자라도 다리에 닿는다. 나머지는 인식 떨림과
     # 캐스터에 밀리는 몫이다.
@@ -3093,7 +3147,11 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
     #   (63mm)에 걸려 실패한다(2026-09-28: +58 -> +66mm). 회전 몫을 남겨
     #   두려면 도착 자세는 더 좁게 맞춰야 한다. nav2 도착 정밀도가 ±30mm
     #   라 그보다 좁히면 다시 서기를 되풀이하기만 한다.
-    JOB_RESTAND_LAT = 0.030
+    # ⚠ 2026-12-04 0.030 -> JOB_LAT_MAX(=한계 안이면 다시 서지 않음). 사용자: "살짝벗어나도 거기서 진행하면".
+    #   렉이 POI 에서 5~9cm 벗어나 있으면 30mm 문턱에 걸려 옆으로 짧게 다시 섰는데, 그 짧은 이동이 오히려
+    #   45 / 77 / 86 / 87 / 116mm 로 어긋나(같은 날 15:47 · 16:31 · 16:43) 한계를 넘겨 실패했다.
+    #   첫 측정(+51, +86mm)은 한계 안이었다 — 그대로 진입하며 조향으로 지운다.
+    JOB_RESTAND_LAT = 0.15
     # 렉 밖에서 '진입 여유 부족' 등으로 멈추면 대기 자리로 돌아가 이만큼
     # 다시 해 본다(2026-09-28: 5회 중 1회, 캐스터에 차여 방향 -11도로 입구
     # 앞 정지). 다리 사이에 들어간 뒤에는 다시 하지 않고 그 자리에서 멈춘다.
@@ -3584,14 +3642,26 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
     #   사용자 지적 "출발할 때 캐스터 영향으로 급회전"). 렉 한가운데에서 기어가듯
     #   조금 앞으로 가서 미리 뒤집는다 — 그 자리가 앞뒤 다리에서 가장 멀다.
     #   뒤집히려면 캐스터 오프셋의 두 배쯤 움직여야 한다.
-    JOB_PREFLIP_M   = 0.04
+    # ⚠ 0.04 -> 0 (2026-12-04): 다 들어간 뒤 40mm 앞으로 나오는 만큼 렉이 포스트에서 멀어져 리프트 구간
+    #   (포스트 뒤 65cm) 밖으로 걸쳤다. 포스트 쪽으로 더 들어갈 수도 없어(선반에 닿음) 뒤집기를 뺀다.
+    #   나올 때 첫 움직임에 캐스터가 뒤집히며 조금 차일 수 있다. 되살리려면 0.04.
+    JOB_PREFLIP_M   = 0.0
     # ⚠ 2026-11-13 로봇 앞끝에서 뒤로 190mm 에 포스트(넥)가 새로 섰다(사용자). 끝까지(로봇 중심 =
     #   렉 중심) 들어가면 포스트 뒤 면이 렉 중심에서 247mm — ls_origin 입구 다리 줄(283mm)보다 안쪽이라
     #   맨 아래 선반에 부딪힌다. 포스트 뒤 면이 '입구 다리 중심 + 선반 내민 몫 + 여유' 밖에 남도록
     #   그만큼 덜 들어간다(ls_origin 86mm). 리프트는 렉 중심에서 그만큼 입구 쪽을 든다.
     JOB_POST_FROM_FRONT = 0.19   # 앞끝 -> 포스트 뒤 면 [m]
     JOB_SHELF_PAST_LEG = 0.02    # 선반 끝이 다리 중심보다 내민 몫 (추정) [m]
-    JOB_POST_CLEAR = 0.03        # 여유 [m]
+    # 2026-12-04 사용자: "렉을 들 수 있는 위치가 포스트 뒤쪽 끝에서 65cm 안 — 포스트 뒤끝에서 1cm 띄어두고
+    #   나머지에서 들게". 새 차체(앞끝 +0.420)에서 포스트 뒤 면 = +0.230, 그 뒤 65cm = -0.420 = 로봇 뒤끝.
+    # 2026-12-04 0.01 -> 0.03 사용자: "렉진입해서 포스트랑 렉이랑 붙어있음 1cm 공간에서 3cm 로 줘도 될듯"
+    #   (16:19 진입). 리프트 구간 검사: ls_origin 선반 포함 606mm <= 650 - 30 = 620mm (통과).
+    JOB_POST_CLEAR = 0.03        # 포스트 뒤 면 ~ 렉 선반 끝 [m] (예전 0.03 -> 0.01 -> 0.03)
+    JOB_LIFT_ZONE = 0.65         # 포스트 뒤 면부터 렉을 들 수 있는 길이 [m]
+    # 실측 보정 (2026-12-04 15:02, ls_origin): 계산대로 멈추라고 했는데 포스트 끝 ~ 렉이 실측 100mm
+    #   (목표 10mm). 뒤집기 35mm 를 빼고 남은 55mm = 미끄러짐 예측 과다(옛 50mm 대 실제 11mm, 31mm)
+    #   + 선반 돌출 · 포스트 위치 추정 차(24mm). 그만큼 더 들어간다. 한 번 잰 값 — 다시 재서 고칠 것.
+    JOB_POST_TRIM = 0.055        # [m]
     JOB_PREFLIP_V   = 0.03
     JOB_PREFLIP_S   = 8.0     # 시간 한도 [s]
     JOB_PREFLIP_SETTLE_S = 0.6  # 후진이 끝나고 완전히 설 때까지 [s]
@@ -3893,6 +3963,9 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
             return False, "'%s' 가 없습니다" % poi_name
         if poi["kind"] != "cart":
             return False, "'%s' 는 대차 지점이 아닙니다" % poi_name
+        zone_error = self._job_lift_zone_error(poi.get("cart"))
+        if zone_error:
+            return False, zone_error
         clearance_error = self._job_clearance_error(poi.get("cart"))
         if clearance_error:
             return False, clearance_error
@@ -4437,6 +4510,21 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
             worst = max(worst, abs(lat) + lever * tn)
         return worst
 
+    def _job_lift_zone_error(self, cart):
+        """렉(선반 포함 깊이)이 리프트 구간(포스트 뒤 면 + 여유 ~ 그 뒤 JOB_LIFT_ZONE)에 안 들어가면 이유."""
+        try:
+            depth = float(self._cart_spec(cart).get("depth") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if depth <= 0.0:
+            return None
+        need = depth + 2.0 * self.JOB_SHELF_PAST_LEG
+        room = self.JOB_LIFT_ZONE - self.JOB_POST_CLEAR
+        if need > room:
+            return ("'%s' 렉은 깊이 %.0fmm(선반 포함 약 %.0fmm)라 리프트로 들 수 있는 구간 %.0fmm 보다 깁니다 — "
+                    "들 수 없습니다" % (cart, depth * 1000, need * 1000, room * 1000))
+        return None
+
     def _job_post_stop(self, cart=None):
         """포스트가 렉 선반 아래로 안 들어가도록 렉 중심 앞에서 멈출 거리 [m] (0 이상)."""
         try:
@@ -4446,7 +4534,7 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         if depth <= 0.0:
             depth = 0.70                      # 모르면 넉넉히 (가장 깊은 등록 렉 수준)
         need = (depth / 2.0 + self.JOB_SHELF_PAST_LEG + self.JOB_POST_CLEAR
-                - (self.JOB_HALF_L - self.JOB_POST_FROM_FRONT))
+                - (self.JOB_HALF_L - self.JOB_POST_FROM_FRONT)) - self.JOB_POST_TRIM
         return max(0.0, need)
 
     def _job_preflip_start(self):
@@ -6856,6 +6944,10 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
     #   줄어드는 빠르기(2.5x0.9=2.25 rad/s^2)가 base_node 감속 한도 1.5 를 넘어 실제가 못 따라왔다.
     #   DEPART_KP x DEPART_W_NORACK <= 1.5 로 둔다.
     DEPART_KP = 1.6
+    # 2026-12-04 사용자: "렉을 들고있는 상태에서도 움직일때는 원래 속도대로, 들어가고 나갈때만 천천히".
+    #   True 면 렉을 들어도(리프트 bottom 이 아니어도) 출발 · 도착 회전을 렉 없을 때와 같은 속도로 한다.
+    #   렉 진입 · 나오기(JOB_V_FIXED 0.10)는 그대로 천천히. 되돌리려면 False.
+    RACK_SAME_SPEED = True
     # ⚠ 2026-11-20 0.05초 기록: 끝에 6도 남기고 지령이 0.16 rad/s 까지 내려가면 차체가 0.6초 가까이 거의 선다
     #   (실제 0.03~0.09, 자이로는 반대로 -0.08) — 너무 느린 회전 지령은 차체가 못 따라 돈다. 렉 없을 때 끝도
     #   DEPART_W_END 아래로 안 내리고, 지령을 끊고 더 도는 양은 '실제 회전 속도 x DEPART_COAST_S' 로 본다
@@ -6996,7 +7088,7 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         if pts is None or len(pts) == 0:
             return 0
         pad = self.SPIN_PAD if pad is None else pad
-        L, W = self.JOB_HALF_L, self.JOB_HALF_W
+        L, W = self._body_LW()                  # 2026-12-04 렉을 들면 렉까지 (rack_carry.py)
         # 지금 자리에서 이미 차체 안인 점은 자기 몸 · 잡음이다
         self_pts = (np.abs(pts[:, 0]) <= L) & (np.abs(pts[:, 1]) <= W)
         p = pts[~self_pts] - np.array([dx, 0.0])
@@ -7015,7 +7107,7 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         """곧게 dx [m] 갈 때 차체 앞(뒤) 띠에 드는 점 수."""
         if pts is None or len(pts) == 0 or dx == 0.0:
             return 0
-        L, W, pad = self.JOB_HALF_L, self.JOB_HALF_W, self.SPIN_PAD
+        (L, W), pad = self._body_LW(), self.SPIN_PAD
         band = np.abs(pts[:, 1]) <= W + pad
         if dx > 0:
             band &= (pts[:, 0] > L) & (pts[:, 0] <= L + dx + pad)
@@ -7430,8 +7522,8 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         kp, wmin, norack = self.TURN_KP, self.TURN_W_MIN, False
         if self._depart_t <= 1.5 / self.NAV_WATCH_HZ or getattr(self, "_depart_err0", None) is None:
             self._depart_err0 = abs(err)         # 이번 회차 시작 각
-        if getattr(self, "lift", None) == "bottom":
-            wmax = max(wmax, self.DEPART_W_NORACK)   # 렉 없음 (DEPART_W_NORACK 주석)
+        if getattr(self, "lift", None) == "bottom" or self.RACK_SAME_SPEED:
+            wmax = max(wmax, self.DEPART_W_NORACK)   # 렉 없음 (DEPART_W_NORACK 주석) · 12/04 렉 있어도 같게
             kp = self.DEPART_KP
             if self.DEPART_END_HOLD and self._depart_err0 > math.radians(30.0):   # 큰 회전만
                 wmin, norack = self.DEPART_W_END, True
@@ -7580,6 +7672,15 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         self._sp_fwd_out = False            # 직진 빠져나오기 표시는 이 목표 안에서만 (narrow_poi.sp_out)
         self._sp_out_total = 0.0            # 빠져나온 거리 (회전 공간이 생길 때까지 더 나온다)
         self.sp_cancel()                    # 경로 확인 중이던 POI 요청은 버린다
+        # 2026-12-04 렉을 든 채 렉 자리에 있으면 렉 나오기처럼 축 따라 곧게 나간 뒤 출발 (rack_carry.py)
+        rco = self._rco_needed()
+        if rco is not None:
+            p0 = self.tf_pose()
+            if p0 is not None:
+                self._out_prefetch(seq, x, y, yaw, p0, +1, max(0.0, rco["target"] - rco["s0"]))
+            self._rco_start(rco, g, seq, x, y, yaw, depart)
+            return True, ("렉을 든 채 %.1fm 곧게 나간 뒤 목표로 갑니다 (%.2f, %.2f)"
+                          % (rco["target"] - rco["s0"], x, y))
         # 충전소에 붙어 있으면 먼저 앞으로 곧게 나간다 (charger_dock.py, 2026-11-12)
         if self._cdock_leave_needed():
             p0 = self.tf_pose()
@@ -7690,6 +7791,43 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
                 return (px, py)
         return path[-1]
 
+    def _aim_wait_start(self, pl, g, seq, x, y, yaw, depart):
+        """서 있는 자리 출발: 경로를 받을 때까지(최대 OUT_PLAN_MAX_S) 기다렸다 경로 앞 점을 보고 _nav_dispatch."""
+        self._aim_wait_stop()
+        self._aim_wait = (pl, g, seq, x, y, yaw, depart, time.monotonic())
+        self._aim_wait_timer = self.create_timer(1.0 / self.NAV_WATCH_HZ, self._aim_wait_tick)
+
+    def _aim_wait_stop(self):
+        t = getattr(self, "_aim_wait_timer", None)
+        self._aim_wait_timer = None
+        if t is not None:
+            try:
+                t.cancel()
+                self.destroy_timer(t)
+            except Exception:                                # noqa: BLE001
+                pass
+
+    def _aim_wait_tick(self):
+        pl, g, seq, x, y, yaw, depart, t0 = self._aim_wait
+        if seq != getattr(self, "nav_seq", None) or self.estop:
+            self._aim_wait_stop()                # 정지 · 새 목표 · 비상정지
+            return
+        if not self._plan_poll(pl) and time.monotonic() - t0 < self.OUT_PLAN_MAX_S:
+            return
+        self._aim_wait_stop()
+        path = pl.get("path") if pl else None
+        aim = self._path_aim(path) if path else None
+        if aim is None:
+            self.get_logger().info("출발 경로를 못 받음 (%.1f초) — 목표 점을 보고 출발"
+                                   % (time.monotonic() - t0))
+        self._depart_aim = aim
+        self._aim_done = True
+        try:
+            self._nav_dispatch(g, seq, x, y, yaw, depart)
+        finally:
+            self._depart_aim = None
+            self._aim_done = False
+
     def _out_wait_stop(self):
         t = getattr(self, "_out_wait_timer", None)
         self._out_wait_timer = None
@@ -7774,7 +7912,22 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
                 self._out_prefetch(seq, x, y, yaw, plan[0], plan[1], plan[2])
                 self.sp_out(plan, _after)
                 return True, "직선으로 빠져나온 뒤 목표로 갑니다 (%.2f, %.2f)" % (x, y)
-        # 출발 방향은 경로가 처음 향하는 점으로 (있으면, _out_wait_tick), 없으면 목표 점
+        # 2026-12-04 빠져나오기 없이 서 있는 자리에서 출발할 때도 경로를 먼저 묻고 그 경로의
+        #   DEPART_AIM_M 앞 점을 보고 돈다 (_aim_wait_*). 목표 점을 일직선으로 보고 돌았더니 그 선 위
+        #   6cm 앞 물체를 마주 보게 돌아, 정지 구역(앞 0.583m)에 걸려 회전까지 막혔다
+        #   (16:03 충전소 도킹 3회 실패, 사용자: "회전해서 가면되는거아니야? 왜 경로가 그런거야?").
+        #   - 움직이는 중이면 묻지 않는다(달리던 로봇을 세우지 않게) — 예전대로 목표 점.
+        #   - 경로를 못 받으면(2초 · 실패 · nav2 없음) 예전대로 목표 점.
+        #   - 빠져나온 뒤(_sp_out_done)는 이미 경로를 봤다.
+        if (depart and getattr(self, "_depart_aim", None) is None
+                and not getattr(self, "_sp_out_done", False)
+                and not getattr(self, "_aim_done", False)
+                and self._route_still()):
+            pl = self._depart_plan_request(x, y, yaw)
+            if pl is not None:
+                self._aim_wait_start(pl, g, seq, x, y, yaw, depart)
+                return True, "경로를 확인한 뒤 출발합니다 (%.2f, %.2f)" % (x, y)
+        # 출발 방향은 경로가 처음 향하는 점으로 (있으면, _out_wait_tick · _aim_wait_tick), 없으면 목표 점
         ax, ay = getattr(self, "_depart_aim", None) or (x, y)
         if depart and self.depart_mode == "nav2":
             # 전진은 처음부터 nav2 가 조향, 속도만 낮춘다. 다만 목표가 옆·뒤면
@@ -8254,7 +8407,8 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         """도착 회전 최대 속도 [rad/s]."""
         if not getattr(self, "_np_turning", False):
             return self.TURN_W_MAX
-        if getattr(self, "_np_mode", "narrow") == "open" and getattr(self, "lift", None) == "bottom":
+        if getattr(self, "_np_mode", "narrow") == "open" and (
+                getattr(self, "lift", None) == "bottom" or self.RACK_SAME_SPEED):
             return self.TURN_W_OPEN_NORACK
         return self.NP_TURN_W
 
@@ -8884,6 +9038,9 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         if getattr(self, "cleave", {}).get("state") == "leaving":
             busy = True
             self.cleave_cancel()
+        if getattr(self, "rco", {}).get("state") == "leaving":
+            busy = True
+            self.rco_cancel()
         self._nav_early_seq = None
         self.nav_seq = getattr(self, "nav_seq", 0) + 1
         if self.nav_goal is not None:
@@ -9910,6 +10067,7 @@ class ApiNode(ChargerDockMixin, NarrowPoiMixin, Node):
         if getattr(self, "cdock", {}).get("state") in self.CD_BUSY:
             self.cdock_cancel("정지 명령으로 충전소 도킹을 멈췄습니다", stop=False)
         self.cleave_cancel()
+        self.rco_cancel()
         self.np_cancel()
         # 도착 뒤 제자리 방향 맞추기는 nav2 가 아니라 여기 타이머가 돌린다.
         if (getattr(self, "nav_goal", None) is not None
@@ -9984,6 +10142,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/":
             self._html(PAGE)
+        elif p == "/display":
+            self._html(DISPLAY_PAGE)            # 로봇 모니터 안내 화면 (display_ui.py, 2026-12-04)
+        elif p == "/display/status":
+            self._json(n.display_status())
         elif p == "/api":
             self._json({
                 "Device": base + "/device/info",
@@ -10072,6 +10234,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(n.cart_specs_json())
         elif p == "/network":
             self._json(n.net_status())
+        elif p == "/sound":
+            self._json(n.sound_status())
+        elif p == "/io":
+            self._json(n.io_status())
         elif p == "/network/wifi":
             ok, msg, lst = n.wifi_scan(
                 self.path.find("rescan=0") < 0)
@@ -10211,11 +10377,16 @@ class Handler(BaseHTTPRequestHandler):
             ok, msg = n.set_twist(b.get("linear", 0.0), b.get("angular", 0.0))
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif p == "/services/estop":
-            n.estop = bool(b.get("enable", True))
+            # 웹 비상정지. ESTOP 버튼(estop_hw)이 눌려 있으면 웹에서 풀어도 계속 멈춤 (2026-12-04)
+            n.estop_sw = bool(b.get("enable", True))
+            n.estop = n.estop_sw or getattr(n, "estop_hw", False)
             n.stop_now()
             if n.estop:
                 n.lift_stop_async()
             self._json({"ok": True, "emergency_stop_pressed": n.estop})
+        elif p == "/lift/alarm/ack":
+            ok, msg = n.lift_alarm_ack()
+            self._json({"ok": ok, "message": msg})
         elif p == "/services/stop":
             n.stop_now()
             n.lift_stop_async()
@@ -10235,6 +10406,9 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/nav/goto":
             why = n._loc_unsure()
             ok, msg = (False, why) if why else n.nav_goto(b.get("x"), b.get("y"), b.get("yaw", 0.0))
+            if ok:
+                n.hw_task_note("nav", x=float(b.get("x")), y=float(b.get("y")),
+                               yaw=float(b.get("yaw", 0.0)))
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif p == "/nav/cancel":
             ok, msg = n.nav_cancel()
@@ -10250,11 +10424,22 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif p == "/pois/goto":
             ok, msg = n.poi_goto(b.get("name"))
+            if ok:
+                n.hw_task_note("poi", name=b.get("name"))
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif p == "/route/start":
             ok, msg = n.route_start(b.get("a"), b.get("b"), b.get("repeat", 1),
                                     b.get("dwell", 0.0), lift=b.get("lift", True))
             self._json({"ok": ok, "message": msg}, 200 if ok else 409)
+        elif p == "/sound/volume":
+            ok, msg = n.sound_volume(b.get("volume"))
+            self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        elif p == "/sound/play":
+            ok, msg = n.sound_play(b.get("id"), loop=bool(b.get("loop", False)))
+            self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        elif p == "/sound/stop":
+            ok, msg = n.sound_stop()
+            self._json({"ok": ok, "message": msg})
         elif p == "/test/arrive_turn_dir":
             # 시험용: 거의 반대로 도는 도착 회전 방향 고정 (ARRIVE_TURN_FORCE 주석)
             d = b.get("dir", 0)

@@ -1,0 +1,9 @@
+# 로봇 전원 버튼을 길게 누르면 api_node(und_amr1, 서비스라 로그인 세션 밖)가 PC 를 끈다 (2026-12-04).
+# 설치: sudo cp deploy/polkit/50-und-amr-poweroff.pkla /etc/polkit-1/localauthority/50-local.d/
+# 확인: busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanPowerOff  → "yes"
+[UND_AMR robot power button]
+Identity=unix-user:und_amr1
+Action=org.freedesktop.login1.power-off;org.freedesktop.login1.power-off-multiple-sessions;org.freedesktop.login1.power-off-ignore-inhibit
+ResultAny=yes
+ResultInactive=yes
+ResultActive=yes

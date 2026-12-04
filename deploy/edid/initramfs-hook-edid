@@ -1,0 +1,10 @@
+#!/bin/sh
+# /etc/initramfs-tools/hooks/edid — amdgpu 는 initramfs 에서 올라오므로 EDID 덮어쓰기 파일도 거기 넣는다.
+# 2026-12-03 터치 모니터(TYT "HDMI", 1024x600)가 YCbCr 지원을 알리지만 실제로는 못 받아 화면이 초록빛 →
+# YCbCr 표시를 끈 EDID(tyt-hdmi-rgb.bin)로 amdgpu 가 RGB 로 보내게 한다.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0;; esac
+. /usr/share/initramfs-tools/hook-functions
+mkdir -p "${DESTDIR}/lib/firmware/edid"
+cp /lib/firmware/edid/*.bin "${DESTDIR}/lib/firmware/edid/"
