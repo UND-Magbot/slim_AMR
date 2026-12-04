@@ -15,6 +15,8 @@ Core/Src/can2.c \
 Core/Src/gpio.c \
 Core/Src/l2db4830.c \
 Core/Src/lift.c \
+Core/Src/io_in.c \
+Core/Src/eth_wol.c \
 Core/Src/main.c \
 Core/Src/rs485.c \
 Core/Src/RS485_KincoFD125.c \
@@ -38,6 +40,8 @@ Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_cortex.c \
 Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_dma.c \
 Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_dma_ex.c \
 Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_exti.c \
+Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_eth.c \
+Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_eth_ex.c \
 Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_fdcan.c \
 Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_flash.c \
 Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal_flash_ex.c \

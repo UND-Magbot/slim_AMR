@@ -1,8 +1,12 @@
 /* lift.c - lifting outputs (2026-10-07, up moved PA1 -> PA4;
- *          2026-10-30 wiring moved PA4 / PA6 -> PC0 / PE1)
+ *          2026-10-30 wiring moved PA4 / PA6 -> PC0 / PE1;
+ *          2026-12-03 HW 재장착 때 배선이 PA4 / PA6 으로 돌아가 펌웨어도 맞춤.
+ *          처음 올림 PA4 로 했더니 실제로는 반대로 움직여 올림 PA6 / 내림 PA4;
+ *          2026-12-04 사용자가 뒤 액추에이터 배선을 손본 뒤 올림·내림이 다시 반대 →
+ *          올림 PA4 / 내림 PA6)
  *
- *   PC0 HIGH = lift goes up,   LOW again once it is fully up
- *   PE1 HIGH = lift goes down, LOW again once it is fully down
+ *   PA4 HIGH = lift goes up,   LOW again once it is fully up
+ *   PA6 HIGH = lift goes down, LOW again once it is fully down
  *
  * There is no end sensor wired, so a move ends by time: the output is
  * dropped LOW after the up / down travel time (settable with 'l t').
@@ -11,8 +15,8 @@
  *
  * Console (the line must carry a " %XXXX" CRC-16 check value):
  *   l                 show state
- *   l up [ms]         PC0 HIGH for the up time (or ms), then LOW
- *   l down [ms]       PE1 HIGH for the down time (or ms), then LOW
+ *   l up [ms]         PA4 HIGH for the up time (or ms), then LOW
+ *   l down [ms]       PA6 HIGH for the down time (or ms), then LOW
  *   l stop            both LOW now
  *   l t <up> <down>   set travel times in ms (RAM only, back to default
  *                     on reset)
@@ -22,15 +26,16 @@
  * While the MCU is in reset / the bootloader the pins float - the lift
  * side should hold its inputs LOW with pull-downs.                       */
 #include "lift.h"
+#include "io_in.h"
 #include "main.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#define LIFT_PORT_UP     GPIOC
-#define LIFT_PIN_UP      GPIO_PIN_0     /* PC0 */
-#define LIFT_PORT_DOWN   GPIOE
-#define LIFT_PIN_DOWN    GPIO_PIN_1     /* PE1 */
+#define LIFT_PORT_UP     GPIOA
+#define LIFT_PIN_UP      GPIO_PIN_4     /* PA4 */
+#define LIFT_PORT_DOWN   GPIOA
+#define LIFT_PIN_DOWN    GPIO_PIN_6     /* PA6 */
 
 #define LIFT_DEFAULT_MS  10000U         /* up / down travel time (2026-10-07) */
 #define LIFT_MAX_MS      60000U         /* never drive longer than this */
@@ -77,8 +82,7 @@ void Lift_Init(void)
 {
   GPIO_InitTypeDef g = {0};
 
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-  __HAL_RCC_GPIOE_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
   HAL_GPIO_WritePin(LIFT_PORT_UP, LIFT_PIN_UP, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(LIFT_PORT_DOWN, LIFT_PIN_DOWN, GPIO_PIN_RESET);
   g.Mode  = GPIO_MODE_OUTPUT_PP;
@@ -93,6 +97,11 @@ void Lift_Init(void)
 
 void Lift_Up(uint32_t ms)
 {
+  if (IoIn_EstopActive())            /* 2026-12-04: no lift move while E-stop held */
+  {
+    printf("[LIFT] up refused - ESTOP\r\n");
+    return;
+  }
   s_runMs = Lift_Clamp(ms ? ms : s_upMs);
   if (s_runMs == 0U)
   {
@@ -102,11 +111,16 @@ void Lift_Up(uint32_t ms)
   Lift_Outputs(1U, 0U);
   s_state   = LIFT_UP;
   s_startMs = HAL_GetTick();
-  printf("[LIFT] up start (PC0 HIGH, %lu ms)\r\n", (unsigned long)s_runMs);
+  printf("[LIFT] up start (PA4 HIGH, %lu ms)\r\n", (unsigned long)s_runMs);
 }
 
 void Lift_Down(uint32_t ms)
 {
+  if (IoIn_EstopActive())
+  {
+    printf("[LIFT] down refused - ESTOP\r\n");
+    return;
+  }
   s_runMs = Lift_Clamp(ms ? ms : s_downMs);
   if (s_runMs == 0U)
   {
@@ -116,7 +130,7 @@ void Lift_Down(uint32_t ms)
   Lift_Outputs(0U, 1U);
   s_state   = LIFT_DOWN;
   s_startMs = HAL_GetTick();
-  printf("[LIFT] down start (PE1 HIGH, %lu ms)\r\n", (unsigned long)s_runMs);
+  printf("[LIFT] down start (PA6 HIGH, %lu ms)\r\n", (unsigned long)s_runMs);
 }
 
 void Lift_Stop(void)
@@ -142,7 +156,7 @@ void Lift_Poll(void)
     LiftState_t was = s_state;
     Lift_Outputs(0U, 0U);
     s_state = LIFT_IDLE;
-    printf("[LIFT] %s done (%lu ms) - PC0/PE1 LOW\r\n",
+    printf("[LIFT] %s done (%lu ms) - PA4/PA6 LOW\r\n",
            (was == LIFT_UP) ? "up" : "down", (unsigned long)s_runMs);
   }
 }
@@ -150,7 +164,7 @@ void Lift_Poll(void)
 void Lift_Print(void)
 {
   /* Read back the real pin levels, not just what was asked. */
-  printf("[LIFT] %s PC0=%u PE1=%u up=%lums down=%lums\r\n",
+  printf("[LIFT] %s up(PA4)=%u down(PA6)=%u up=%lums down=%lums\r\n",
          (s_state == LIFT_UP) ? "UP" : (s_state == LIFT_DOWN) ? "DOWN" : "IDLE",
          (unsigned)(HAL_GPIO_ReadPin(LIFT_PORT_UP, LIFT_PIN_UP) == GPIO_PIN_SET),
          (unsigned)(HAL_GPIO_ReadPin(LIFT_PORT_DOWN, LIFT_PIN_DOWN) == GPIO_PIN_SET),

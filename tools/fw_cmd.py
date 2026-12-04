@@ -6,8 +6,8 @@
 base_node 가 포트를 쥐고 있어도 쓰기는 된다(읽기는 base_node 가 로그로 남긴다).
 [DRIVE]/[CAN2]/[BAT]/[UART1]/[LIFT] 줄만 base_node 가 로그에 남긴다.
 
-    python3 tools/fw_cmd.py "l up"              리프팅 올림 (PC0 HIGH -> 올림 시간 뒤 LOW)
-    python3 tools/fw_cmd.py "l down"            리프팅 내림 (PE1 HIGH -> 내림 시간 뒤 LOW)
+    python3 tools/fw_cmd.py "l up"              리프팅 올림 (PA4 HIGH -> 올림 시간 뒤 LOW)
+    python3 tools/fw_cmd.py "l down"            리프팅 내림 (PA6 HIGH -> 내림 시간 뒤 LOW)
     python3 tools/fw_cmd.py "l stop"            리프팅 즉시 정지 (둘 다 LOW)
     python3 tools/fw_cmd.py "l t 10000 10000"   올림/내림 시간 ms (재부팅하면 기본 10000)
     python3 tools/fw_cmd.py l                   리프팅 상태

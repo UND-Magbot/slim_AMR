@@ -10,6 +10,8 @@
 #include "can.h"
 #include "can2.h"
 #include "lift.h"
+#include "io_in.h"
+#include "eth_wol.h"
 #include "usart.h"
 #include "usb_device.h"
 #include "usbd_core.h"
@@ -167,6 +169,13 @@ bool L2DB_SetSpeedRpm(L2dbAxis_t axis, int32_t rpm)
   if (rpm >  L2DB_MAX_RPM) { rpm =  L2DB_MAX_RPM; }
   if (rpm < -L2DB_MAX_RPM) { rpm = -L2DB_MAX_RPM; }
 
+  /* 2026-12-04: hardware E-stop (PB3) held -> wheels stay at 0 whatever asks. */
+  if (IoIn_EstopActive() && (rpm != 0))
+  {
+    IoIn_EstopBlocked();
+    rpm = 0;
+  }
+
   if (!s_axis[axis].enabled && (rpm != 0))
   {
     printf("[L2DB] axis%u not enabled - run 'i' first\r\n", (unsigned)(axis + 1U));
@@ -196,6 +205,13 @@ bool L2DB_SetSpeedCentiRpm(L2dbAxis_t axis, int32_t centiRpm)
   const int32_t lim = (int32_t)L2DB_MAX_RPM * 100;
   if (centiRpm >  lim) { centiRpm =  lim; }
   if (centiRpm < -lim) { centiRpm = -lim; }
+
+  /* 2026-12-04: hardware E-stop (PB3) held -> wheels stay at 0 whatever asks. */
+  if (IoIn_EstopActive() && (centiRpm != 0))
+  {
+    IoIn_EstopBlocked();
+    centiRpm = 0;
+  }
 
   if (!s_axis[axis].enabled && (centiRpm != 0))
   {
@@ -521,7 +537,9 @@ void L2DB_ConsoleHelp(void)
     "   d            show wheel direction signs\r\n"
     "   d <n> <+-1>  set axis n direction (mirror-mounted wheels)\r\n"
     "   c            enable comm-loss shutdown + save (reboot drive after)\r\n"
-    "   l up|down [ms]  lift: PC0 / PE1 HIGH, LOW after travel time; l stop; l t <up> <down>\r\n"
+    "   l up|down [ms]  lift: up PA4 / down PA6 HIGH, LOW after travel time; l stop; l t <up> <down>\r\n"
+    "   e               inputs: PC0 PE1 PB7 PB4 (prox) PB3 (ESTOP) PD3 (sound) PA15 (power)\r\n"
+    "   m | m w         LAN: PHY / link status | send Wake-on-LAN to the PC\r\n"
     "   n <kbps> [p] [a]  CAN2 probe: p 0=PB12/13 1=PB5/6, a=ACK; n=table, n 0=off\r\n"
     "   boot         enter DFU bootloader (no BOOT0 jumper needed)\r\n"
     "   p            scan CAN1 node ids 1..127 (drives not answering?)\r\n"
@@ -701,6 +719,14 @@ void L2DB_ConsoleExecLine(char *line)
 
     case 'l':                /* l | l up|down [ms] | l stop | l t <up> <down> : lift */
       Lift_ConsoleCmd(args);
+      break;
+
+    case 'm':                /* m : LAN / PHY status, m w : send Wake-on-LAN now */
+      EthWol_ConsoleCmd(args);
+      break;
+
+    case 'e':                /* e : external inputs (prox, ESTOP, buttons) */
+      IoIn_ConsoleCmd(args);
       break;
 
     case 'n':                /* n | n <kbps> [pins 0|1] [a] | n 0 : CAN2 probe */

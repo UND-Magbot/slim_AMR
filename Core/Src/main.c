@@ -26,6 +26,8 @@
 #include "gpio.h"
 #include "rs485.h"
 #include "lift.h"
+#include "io_in.h"
+#include "eth_wol.h"
 #include "system.h"
 
 /* Private includes ----------------------------------------------------------*/
@@ -90,7 +92,8 @@ int main(void)
   SystemClock_Config();
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  Lift_Init();                 /* PC0 up / PE1 down lifting outputs, both LOW */
+  Lift_Init();                 /* PA4 up / PA6 down lifting outputs, both LOW */
+  IoIn_Init();                 /* prox x4, ESTOP, power / sound buttons - report only (2026-12-04) */
   /* MX_USART2_UART_Init(); */
   RS485_Init(115200);
   MX_USB_DEVICE_Init();
@@ -110,6 +113,7 @@ int main(void)
 #endif
   printf("System initialized\r\n");
 #if APP_CAN_BRINGUP
+  EthWol_Init();                /* LAN port: Wake-on-LAN to the PC (2026-12-04) */
   CAN_BringUp();
   (void)CAN2_BatteryInit();
   L2DB_UartReport();
@@ -146,6 +150,7 @@ int main(void)
 #endif
     App_UsbCdc_Handler();
     Lift_Poll();                 /* ends a timed up / down move */
+    IoIn_Poll();                 /* [IO] line on change / every 2 s */
   }
   /* USER CODE END 3 */
 }
